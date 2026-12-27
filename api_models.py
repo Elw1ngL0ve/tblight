@@ -91,6 +91,7 @@ class RegionGebietItem(BaseModel):
 
 class RegionDetail(BaseModel):
     ID: int
+    B: Optional[str] = None
     REGION: str
     NAME2: Optional[str]
     NOTIZ: Optional[str]
@@ -135,6 +136,10 @@ class WegeTreeGruppeItem(BaseModel):
 
 class GebietDetail(BaseModel):
     ID: int
+    Q: Optional[int] = None
+    B: Optional[str] = None
+    GESTEIN_ID: Optional[int] = None
+    SKALA_ID: Optional[int] = None
     GEBIET: str
     NAME2: Optional[str]
     NOTIZ: Optional[str]
@@ -155,6 +160,10 @@ class GebietDetail(BaseModel):
 
 class GruppeDetail(BaseModel):
     ID: int
+    QGR: Optional[int] = None
+    KINDFGR: Optional[int] = None
+    KINDFGR_HINT: Optional[str] = None
+    B: Optional[str] = None
     GRUPPE: str
     NOTIZ: Optional[str]
     GEBIET_ID: Optional[int]
@@ -305,6 +314,14 @@ class GipfelWeg(BaseModel):
 
 class GipfelDetail(BaseModel):
     ID: int
+    OWNER_GIPFEL_NR: Optional[int] = None
+    OWNER_N_BEGEHUNGEN: Optional[int] = None
+    KINDF: Optional[int] = None
+    KINDF_HINT: Optional[str] = None
+    STATUS: Optional[int] = None
+    STATUS_TEXT: Optional[str] = None
+    SPERRDATAB: Optional[int] = None
+    SPERRDATBIS: Optional[int] = None
     GIP_GUID: Optional[str] = None
     GEBIET_ID: Optional[int]
     GRUPPE_ID: Optional[int] = None
@@ -606,6 +623,7 @@ class RoleSplitCounts(BaseModel):
 
 class BegehungListItem(BaseModel):
     ID: int
+    GRDO: Optional[str] = None
     DATUM: Optional[str]
     NOTIZ: Optional[str]
     WEG: Optional[str]
@@ -750,6 +768,10 @@ class SeilschaftMember(BaseModel):
 
 class BegehungDetail(BaseModel):
     ID: int
+    OWNER_BEG_NR: Optional[int] = None
+    OWNER_VORSTIEG_NR: Optional[int] = None
+    GEZ: Optional[int] = None
+    DU_TEXT: Optional[str] = None
     BEG_GUID: Optional[str] = None
     WEG_ID: int
     DATUM: Optional[str]

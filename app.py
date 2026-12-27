@@ -332,6 +332,62 @@ def _owner_id(con: sqlite3.Connection) -> Optional[int]:
     return owner["ID"] if owner else None
 
 
+OWNER_HISTORY_ORDER = "DATUM, POSNR IS NULL, POSNR, ID"
+
+
+def _owner_success_history_cte(con, owner_id: int) -> tuple[str, list]:
+    """One live row per successful owner ascent, with a separately dated history."""
+    role_cte, params = owner_role_cte(owner_id)
+    posnr = "b.POSNR" if _has_column(con, "BEGEHUNGEN", "POSNR") else "NULL"
+    return f"""{role_cte}, owner_success AS (
+        SELECT b.ID, b.DATUM, {posnr} AS POSNR, w.GIPFEL_ID, o.is_lead
+        FROM BEGEHUNGEN b
+        JOIN owner_roles o ON o.BEGEHUNG_ID = b.ID
+        JOIN WEGE w ON w.ID = b.WEG_ID
+        WHERE o.is_attempt = 0
+    ), owner_dated AS (
+        SELECT * FROM owner_success
+        WHERE DATUM GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+          AND DATUM >= '0001-01-01' AND date(DATUM, '+0 days') = DATUM
+    )""", params
+
+
+def _owner_ascent_counters(con, owner_id: Optional[int], beg_id: int) -> dict:
+    empty = {"OWNER_BEG_NR": None, "OWNER_VORSTIEG_NR": None}
+    if owner_id is None:
+        return empty
+    history, params = _owner_success_history_cte(con, owner_id)
+    return one(con, f"""
+        WITH {history}, numbered AS (
+            SELECT ID, ROW_NUMBER() OVER (ORDER BY {OWNER_HISTORY_ORDER}) AS OWNER_BEG_NR,
+                   SUM(is_lead) OVER (
+                       ORDER BY {OWNER_HISTORY_ORDER} ROWS UNBOUNDED PRECEDING
+                   ) AS OWNER_VORSTIEG_NR
+            FROM owner_dated
+        )
+        SELECT OWNER_BEG_NR, OWNER_VORSTIEG_NR FROM numbered WHERE ID = ?
+    """, params + [beg_id]) or empty
+
+
+def _owner_summit_progress(con, owner_id: Optional[int], gipfel_id: int) -> dict:
+    if owner_id is None:
+        return {"OWNER_GIPFEL_NR": None, "OWNER_N_BEGEHUNGEN": None}
+    history, params = _owner_success_history_cte(con, owner_id)
+    return one(con, f"""
+        WITH {history}, first_successes AS (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY GIPFEL_ID ORDER BY {OWNER_HISTORY_ORDER}
+            ) AS summit_ascent_nr FROM owner_dated
+        ), summit_ordinals AS (
+            SELECT GIPFEL_ID, ROW_NUMBER() OVER (
+                ORDER BY {OWNER_HISTORY_ORDER}
+            ) AS nr FROM first_successes WHERE summit_ascent_nr = 1
+        )
+        SELECT (SELECT nr FROM summit_ordinals WHERE GIPFEL_ID = ?) AS OWNER_GIPFEL_NR,
+               (SELECT COUNT(*) FROM owner_success WHERE GIPFEL_ID = ?) AS OWNER_N_BEGEHUNGEN
+    """, params + [gipfel_id, gipfel_id])
+
+
 def _now_tb_timestamp() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S.0000")
 
@@ -804,8 +860,9 @@ def get_regionen(land_id: Optional[int] = None):
 @app.get("/api/regionen/{region_id}", response_model=RegionDetail)
 def get_region_detail(region_id: int):
     with db() as con:
-        region = one(con, """
-            SELECT r.ID, r.REGION, r.NAME2, r.NOTIZ, r.LAND_ID, l.LAND
+        optional = _optional_columns_sql(con, "REGIONEN", "r", ("B",))
+        region = one(con, f"""
+            SELECT r.ID, r.REGION, r.NAME2, r.NOTIZ, r.LAND_ID, l.LAND, {optional}
             FROM REGIONEN r
             LEFT JOIN LAND l ON l.ID = r.LAND_ID
             WHERE r.ID = ?
@@ -882,10 +939,12 @@ def get_gebiete(region_id: Optional[int] = None, land_id: Optional[int] = None):
 @app.get("/api/gebiete/{gebiet_id}", response_model=GebietDetail)
 def get_gebiet_detail(gebiet_id: int):
     with db() as con:
-        gebiet = one(con, """
+        optional = _optional_columns_sql(con, "GEBIETE", "g", ("Q", "B"))
+        gebiet = one(con, f"""
             SELECT g.ID, g.GEBIET, g.NAME2, g.NOTIZ, g.REGION_ID,
-                   r.REGION, r.LAND_ID, l.LAND,
-                   gs.GESTEIN, sk.SKALA as SKALA, sk.AKZ as SKALA_AKZ
+                    r.REGION, r.LAND_ID, l.LAND,
+                    gs.GESTEIN, sk.SKALA as SKALA, sk.AKZ as SKALA_AKZ,
+                    g.GESTEIN AS GESTEIN_ID, g.SKALA AS SKALA_ID, {optional}
             FROM GEBIETE g
             LEFT JOIN REGIONEN r ON r.ID = g.REGION_ID
             LEFT JOIN LAND l ON l.ID = r.LAND_ID
@@ -943,9 +1002,10 @@ def get_gebiet_detail(gebiet_id: int):
 @app.get("/api/gipfelgruppen/{gruppe_id}", response_model=GruppeDetail)
 def get_gipfelgruppe_detail(gruppe_id: int):
     with db() as con:
-        gruppe = one(con, """
+        optional = _optional_columns_sql(con, "GIPFELGRUPPEN", "gg", ("QGR", "KINDFGR", "B"))
+        gruppe = one(con, f"""
             SELECT gg.ID, gg.GRUPPE, gg.NOTIZ, gg.GEBIET_ID,
-                   g.GEBIET, g.REGION_ID, r.REGION, r.LAND_ID, l.LAND
+                    g.GEBIET, g.REGION_ID, r.REGION, r.LAND_ID, l.LAND, {optional}
             FROM GIPFELGRUPPEN gg
             LEFT JOIN GEBIETE g ON g.ID = gg.GEBIET_ID
             LEFT JOIN REGIONEN r ON r.ID = g.REGION_ID
@@ -954,6 +1014,7 @@ def get_gipfelgruppe_detail(gruppe_id: int):
         """, (gruppe_id,))
         if not gruppe:
             return JSONResponse({})
+        gruppe["KINDFGR_HINT"] = _lookup_text(con, "Q", "K_HINT", gruppe["KINDFGR"])
         owner_id = _owner_id(con)
         own, own_params = owner_ascent_filter(owner_id, "b.ID", successful_only=True)
         gruppe["N_GIPFEL"] = con.execute(
@@ -1419,6 +1480,22 @@ def _table_columns(con: sqlite3.Connection, table_name: str) -> set[str]:
     return {r[1] for r in con.execute(f'PRAGMA table_info("{table_name}")').fetchall()}
 
 
+def _optional_columns_sql(con, table: str, alias: str, columns: tuple[str, ...]) -> str:
+    """Project optional columns from trusted schema names without requiring a full DB."""
+    existing = _table_columns(con, table)
+    return ", ".join(
+        f'{alias}."{col}" AS "{col}"' if col in existing else f'NULL AS "{col}"'
+        for col in columns
+    )
+
+
+def _lookup_text(con, table: str, column: str, value: Optional[int]) -> Optional[str]:
+    if value is None or not {"ID", column} <= _table_columns(con, table):
+        return None
+    row = con.execute(f'SELECT "{column}" FROM "{table}" WHERE ID = ?', (value,)).fetchone()
+    return row[0] if row else None
+
+
 def _weg_inline_metadata_sql(existing: set[str], weg_cols: set[str]) -> tuple[str, str]:
     """Build defensive SELECT and JOIN fragments for inline route row metadata."""
     selects: list[str] = []
@@ -1465,8 +1542,15 @@ def _fetch_gipfel_detail(con, gipfel_id: int):
     """, (gipfel_id,))
     if not gipfel:
         return None
-    own, own_params = owner_ascent_filter(_owner_id(con), successful_only=True)
+    gipfel["KINDF_HINT"] = _lookup_text(con, "Q", "K_HINT", gipfel.get("KINDF"))
+    status = gipfel.get("STATUS")
+    gipfel["STATUS_TEXT"] = _lookup_text(con, "STATUS", "STATUS", status) if status and status > 0 else None
+    owner_id = _owner_id(con)
+    gipfel.update(_owner_summit_progress(con, owner_id, gipfel_id))
+    own, own_params = owner_ascent_filter(owner_id, successful_only=True)
     existing = _existing_tables(con)
+    if not {"ID", "STATUS"} <= _table_columns(con, "STATUS"):
+        existing.discard("STATUS")
     weg_cols = _table_columns(con, "WEGE")
     inline_select, inline_joins = _weg_inline_metadata_sql(existing, weg_cols)
     wege = rows(con, f"""
@@ -2300,11 +2384,12 @@ def get_begehungen(
         ).fetchone()[0]
 
         unscoped_flag = 1 if owner_id is None else 0
+        grdo_select = _optional_columns_sql(con, "WEGE", "w", ("GRDO",))
         sql = f"""
             WITH {role_cte}
             SELECT b.ID, b.DATUM, b.NOTIZ,
-                   w.WEG, w.ID as WEG_ID,
-                   w.GRDX, g.GRDR as GRAD_TEXT,
+                    w.WEG, w.ID as WEG_ID,
+                    w.GRDX, g.GRDR as GRAD_TEXT, {grdo_select},
                    gp.GIPFEL, gp.ID as GIPFEL_ID,
                    ge.GEBIET, ge.ID as GEBIET_ID,
                    GROUP_CONCAT(DISTINCT p.VORNAME || ' ' || p.NAME) as PARTNER,
@@ -2710,6 +2795,7 @@ def get_begehungen_day(
             summary["N_NOTIZEN"] = len(tagesnotizen)
 
         has_posnr = _has_column(con, "BEGEHUNGEN", "POSNR")
+        grdo_select = _optional_columns_sql(con, "WEGE", "w", ("GRDO",))
         posnr_select = "b.POSNR" if has_posnr else "NULL AS POSNR"
         posnr_order = (
             "CASE WHEN b.POSNR IS NULL THEN 1 ELSE 0 END, b.POSNR, b.ID"
@@ -2722,8 +2808,8 @@ def get_begehungen_day(
             f"""
             WITH {role_cte}
             SELECT b.ID, b.DATUM, {posnr_select}, b.NOTIZ,
-                   w.WEG, w.ID as WEG_ID,
-                   w.GRDX, g.GRDR as GRAD_TEXT,
+                    w.WEG, w.ID as WEG_ID,
+                    w.GRDX, g.GRDR as GRAD_TEXT, {grdo_select},
                    gp.GIPFEL, gp.ID as GIPFEL_ID,
                    ge.GEBIET, ge.ID as GEBIET_ID,
                    GROUP_CONCAT(DISTINCT p.VORNAME || ' ' || p.NAME) as PARTNER,
@@ -2790,6 +2876,7 @@ def _fetch_begehung_detail(con, beg_id: int):
         WHERE s.BEGEHUNG_ID = ?
         ORDER BY s.POSNR, s.ID
     """, (beg_id,))
+    beg.update(_owner_ascent_counters(con, _owner_id(con), beg_id))
     return beg
 
 

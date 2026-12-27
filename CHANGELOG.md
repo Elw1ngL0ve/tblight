@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Upper hierarchy and summit read-detail metadata parity (#38):
+  - Region/area/group notable flags, area/group ratings, group/summit child-friendliness hints, and summit alternate name/type, quality, coordinates, and notable/marked/private flags; valid zero ratings and coordinates remain visible while empty fields stay hidden.
+  - Recurring summit closure bounds display localized day/month intervals, including partial and year-crossing ranges; unknown positive status still shows a warning. APIs preserve raw metadata/area rock and scale IDs and support missing optional columns/lookups.
+  - Live personal summit discovery ordinals and successful ascent counts; repeated climbs do not inflate summit ordinals, and undated successes count without inventing a discovery date.
+- Ascent read-detail and list metadata parity (#53):
+  - Historical route ascent numbering (`GEZ`), read-only uncertain-date text (`DU_TEXT`), and notes attached to the correct rope-team member; empty note columns and absent numbering remain hidden.
+  - Live personal successful-ascent and cumulative lead counters in date/day-position order, excluding attempts, foreign records, and undated ascents.
+  - Distinct original route grades in flat and day rows (for example `IV [4-]`), suppressing duplicates without changing filters, ordering, or navigation.
 - Full TB6/TB7 `WEGE` route metadata parity in `WegDetailPanel`, `GET /api/wege/{id}`, and inline route rows (`WegeTree`, `WegeList`, `GipfelDetailPanel`) (#30):
   - Surfaced alternate route name (`NAME2`), jump grade (`GRDSP` via `GRDSPRUNG`), overall protection rating (`SI`, preserving `0 = ±`), guidebook ratings (*Standardführer* `*_HEINI` and *Kompaktführer* `*_KKF` including warnings `!`, stars/classic `°`, and grade deviations), compass aspect (`AUSRICHTUNG`), sun/shade (`VL`/`LAGE`), suitability (`VE`/`E`), rock condition (`VI`/`INFO`), guidebook route number (`NR`), first-ascent text (`EB_TEXT`), personal route note (`NOTIZ`), active closure warning badge (`STATUS > 0`), and notable/marked/private flags (`B`/`X`/`PRIVAT`) while keeping empty fields hidden in read mode.
   - Added bidirectional clickable variant links (`parent_weg` via `WEGE.VAR_ZU` and child `varianten`) to jump directly between parent routes and variants in the hierarchy explorer.

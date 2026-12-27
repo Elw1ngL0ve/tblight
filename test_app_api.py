@@ -1288,6 +1288,208 @@ def test_only_mine_falls_back_to_unscoped_without_owner(ownerless_client):
     assert tree_mine == tree_all
 
 
+@pytest.mark.parametrize("lookup", ["present", "missing_column", "missing_table"])
+def test_hierarchy_metadata_preserves_ratings_ids_and_children(client, lookup):
+    _seed_hierarchy_db()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript("""
+            ALTER TABLE REGIONEN ADD COLUMN B TEXT;
+            ALTER TABLE GEBIETE ADD COLUMN Q INTEGER;
+            ALTER TABLE GIPFELGRUPPEN ADD COLUMN QGR INTEGER;
+            ALTER TABLE GIPFELGRUPPEN ADD COLUMN KINDFGR INTEGER;
+            ALTER TABLE GIPFELGRUPPEN ADD COLUMN B TEXT;
+            UPDATE REGIONEN SET B = 'T' WHERE ID = 1;
+            UPDATE GEBIETE SET Q = 0, B = 'T' WHERE ID = 10;
+            UPDATE GIPFELGRUPPEN SET QGR = 2, KINDFGR = 0, B = 'T' WHERE ID = 50;
+        """)
+        if lookup == "present":
+            con.executescript("CREATE TABLE Q (ID INTEGER PRIMARY KEY, K_HINT TEXT); INSERT INTO Q VALUES (0, 'Kinder möglich');")
+        elif lookup == "missing_column":
+            con.execute("CREATE TABLE Q (ID INTEGER PRIMARY KEY)")
+    region = client.get("/api/regionen/1").json()
+    area = client.get("/api/gebiete/10").json()
+    group = client.get("/api/gipfelgruppen/50").json()
+    assert region["B"] == area["B"] == group["B"] == "T"
+    assert (area["Q"], area["GESTEIN_ID"], area["SKALA_ID"]) == (0, 1, 1)
+    assert (area["GESTEIN"], area["SKALA"]) == ("Sandstein", "sächsisch")
+    assert (group["QGR"], group["KINDFGR"]) == (2, 0)
+    assert group["KINDFGR_HINT"] == ("Kinder möglich" if lookup == "present" else None)
+    assert region["gebiete"][0]["ID"] == 10
+    assert area["gruppen"][0]["ID"] == 50
+    assert group["gipfel"][0]["ID"] == 101
+    assert (group["LAND_ID"], group["REGION_ID"], group["GEBIET_ID"]) == (1, 1, 10)
+
+
+def test_hierarchy_metadata_missing_optional_columns(client):
+    _seed_hierarchy_db()
+    assert client.get("/api/regionen/1").json()["B"] is None
+    assert client.get("/api/gebiete/10").json()["Q"] is None
+    group = client.get("/api/gipfelgruppen/50").json()
+    assert all(group[field] is None for field in ("QGR", "KINDFGR", "KINDFGR_HINT", "B"))
+
+
+@pytest.mark.parametrize("status, expected", [(0, None), (2, "zeitweilig"), (99, None)])
+def test_gipfel_metadata_raw_closures_and_zero_values(client, status, expected):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript("""
+            ALTER TABLE GIPFEL ADD COLUMN KINDF INTEGER;
+            ALTER TABLE GIPFEL ADD COLUMN STATUS INTEGER;
+            ALTER TABLE GIPFEL ADD COLUMN SPERRDATAB INTEGER;
+            ALTER TABLE GIPFEL ADD COLUMN SPERRDATBIS INTEGER;
+            CREATE TABLE Q (ID INTEGER PRIMARY KEY, K_HINT TEXT);
+            INSERT INTO Q VALUES (0, 'Kinder möglich');
+        """)
+        con.execute("""UPDATE GIPFEL SET NAME2 = 'Zweiter Name', QG = 0, KINDF = 0,
+                    STATUS = ?, SPERRDATAB = 46, SPERRDATBIS = 45, GPS_B = 0, GPS_L = 14,
+                    B = 'T', X = 'T', PRIVAT = 'T' WHERE ID = 100""", (status,))
+    response = client.get("/api/gipfel/100")
+    assert response.status_code == 200
+    g = response.json()
+    assert (g["KINDF"], g["KINDF_HINT"], g["QG"]) == (0, "Kinder möglich", 0)
+    assert (g["STATUS"], g["STATUS_TEXT"], g["SPERRDATAB"], g["SPERRDATBIS"]) == (status, expected, 46, 45)
+    assert (g["NAME2"], g["TYP"], g["GIPFELTYP"], g["GPS_B"], g["GPS_L"]) == ("Zweiter Name", 1, "Gipfel", 0, 14)
+    assert (g["B"], g["X"], g["PRIVAT"]) == ("T", "T", "T")
+    assert g["wege"][0]["ID"] == 1000
+
+
+@pytest.mark.parametrize("lookup", ["missing_table", "missing_column"])
+def test_gipfel_metadata_missing_lookup(client, lookup):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript("""
+            ALTER TABLE GIPFEL ADD COLUMN KINDF INTEGER;
+            ALTER TABLE GIPFEL ADD COLUMN STATUS INTEGER;
+            UPDATE GIPFEL SET KINDF = 0, STATUS = 2 WHERE ID = 100;
+            DROP TABLE STATUS;
+        """)
+        if lookup == "missing_column":
+            con.execute("CREATE TABLE STATUS (ID INTEGER PRIMARY KEY)")
+            con.execute("CREATE TABLE Q (ID INTEGER PRIMARY KEY)")
+    g = client.get("/api/gipfel/100").json()
+    assert (g["KINDF"], g["STATUS"]) == (0, 2)
+    assert g["KINDF_HINT"] is None and g["STATUS_TEXT"] is None
+
+
+def test_gipfel_metadata_missing_optional_columns(client):
+    g = client.get("/api/gipfel/100").json()
+    assert all(g[field] is None for field in ("KINDF", "KINDF_HINT", "STATUS", "STATUS_TEXT", "SPERRDATAB", "SPERRDATBIS"))
+    assert client.get("/api/gipfel/999999").json() == {}
+
+
+@pytest.mark.parametrize("gez", [None, 0, 17])
+def test_begehung_detail_historical_metadata_and_participant_notes(client, gez):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript("""
+            ALTER TABLE BEGEHUNGEN ADD COLUMN GEZ INTEGER;
+            ALTER TABLE BEGEHUNGEN ADD COLUMN DU_TEXT TEXT;
+            UPDATE SEILSCHAFT SET NOTIZ = 'Partnernotiz' WHERE ID = 9000;
+        """)
+        con.execute("UPDATE BEGEHUNGEN SET GEZ = ?, DU = 'T', DU_TEXT = 'Sommer 1917' WHERE ID = 5000", (gez,))
+    b = client.get("/api/begehungen/5000").json()
+    assert (b["GEZ"], b["DU"], b["DU_TEXT"], b["DATUM"]) == (gez, "T", "Sommer 1917", "2026-08-15")
+    assert b["seilschaft"][0]["NOTIZ"] == "Partnernotiz"
+    assert b["seilschaft"][0]["ART"] == "V"
+
+
+@pytest.mark.parametrize("missing_grdo", [False, True])
+def test_begehungen_original_grade_preserves_filters_and_orders(mixed_client, missing_grdo):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        if missing_grdo:
+            con.execute("ALTER TABLE WEGE DROP COLUMN GRDO")
+        else:
+            con.execute("UPDATE WEGE SET GRDO = '4-'")
+        con.execute("UPDATE BEGEHUNGEN SET DATUM = '2026-08-15', POSNR = 1 WHERE ID = 5003")
+        con.execute("UPDATE BEGEHUNGEN SET POSNR = 2 WHERE ID = 5000")
+    flat = mixed_client.get("/api/begehungen", params={"person_id": 1, "year": 2026}).json()
+    assert flat["total"] == 2
+    assert [b["ID"] for b in flat["items"]] == [5003, 5000]
+    day = mixed_client.get("/api/begehungen/zeit/2026/8/15", params={"person_id": 1}).json()
+    assert [b["ID"] for b in day["items"]] == [5003, 5000]
+    assert all(b["GRDO"] == (None if missing_grdo else "4-") for b in flat["items"] + day["items"])
+    assert mixed_client.get("/api/begehungen/5000").json()["GEZ"] is None
+    assert mixed_client.get("/api/begehungen/5000").json()["DU_TEXT"] is None
+    assert mixed_client.get("/api/begehungen/999999").json() == {}
+
+
+def test_owner_ascent_counters_global_live_history(mixed_client):
+    def counters(beg_id):
+        b = mixed_client.get(f"/api/begehungen/{beg_id}").json()
+        return b["OWNER_BEG_NR"], b["OWNER_VORSTIEG_NR"]
+
+    assert counters(5005) == (1, 1)  # partner's attempt does not change owner's success
+    assert counters(5004) == (None, None)  # owner's attempt
+    assert counters(5003) == (2, 1)  # successful follow, not a second lead
+    assert counters(5000) == (3, 2)
+    assert counters(5001) == counters(5002) == (None, None)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript("""
+            UPDATE BEGEHUNGEN SET DATUM = '2026-08-15', POSNR = 1 WHERE ID = 5003;
+            UPDATE BEGEHUNGEN SET POSNR = 1 WHERE ID = 5000;
+            INSERT INTO SEILSCHAFT (ID, BEGEHUNG_ID, PERSON_ID, ART, VERSUCH)
+                VALUES (9999, 5000, 1, 1, 'F');
+        """)
+    assert counters(5000) == (2, 2)  # tie breaks by ascent ID, duplicate owner counted once
+    assert counters(5003) == (3, 2)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute("UPDATE BEGEHUNGEN SET POSNR = NULL WHERE ID = 5000")
+        con.execute("UPDATE SEILSCHAFT SET ART = 2 WHERE BEGEHUNG_ID = 5005 AND PERSON_ID = 1")
+    assert counters(5003) == (2, 0)
+    assert counters(5000) == (3, 1)  # null position last, live role change affects earlier lead count
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute("ALTER TABLE BEGEHUNGEN DROP COLUMN POSNR")
+    assert counters(5000) == (2, 1)  # missing position column uses ID
+    assert counters(5003) == (3, 1)
+
+
+@pytest.mark.parametrize("datum", [None, "", "um 1940", "2026-02-30", "2026-13-01", "0000-01-01"])
+def test_owner_counters_exclude_invalid_or_undated_ascents(client, datum):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute("UPDATE BEGEHUNGEN SET DATUM = ? WHERE ID = 5000", (datum,))
+    b = client.get("/api/begehungen/5000").json()
+    assert b["OWNER_BEG_NR"] is None and b["OWNER_VORSTIEG_NR"] is None
+
+
+def test_owner_counters_ownerless(ownerless_client):
+    b = ownerless_client.get("/api/begehungen/5000").json()
+    assert b["OWNER_BEG_NR"] is None and b["OWNER_VORSTIEG_NR"] is None
+
+
+def test_owner_counters_follow_before_any_lead(client):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute("UPDATE SEILSCHAFT SET ART = 2 WHERE PERSON_ID = 1")
+    b = client.get("/api/begehungen/5000").json()
+    assert (b["OWNER_BEG_NR"], b["OWNER_VORSTIEG_NR"]) == (1, 0)
+
+
+def test_gipfel_owner_progress_repeats_day_order_and_undated(mixed_client):
+    def progress(gipfel_id):
+        g = mixed_client.get(f"/api/gipfel/{gipfel_id}").json()
+        return g["OWNER_GIPFEL_NR"], g["OWNER_N_BEGEHUNGEN"]
+
+    assert progress(101) == (1, 2)
+    assert progress(100) == (2, 1)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript("""
+            UPDATE BEGEHUNGEN SET DATUM = '2023-06-01', POSNR = 1 WHERE ID = 5000;
+            UPDATE BEGEHUNGEN SET POSNR = 2 WHERE ID = 5005;
+            INSERT INTO SEILSCHAFT (ID, BEGEHUNG_ID, PERSON_ID, ART, VERSUCH)
+                VALUES (9999, 5000, 1, 1, 'F');
+        """)
+    assert progress(100) == (1, 1)  # same-day discovery uses position and deduplicates owner entries
+    assert progress(101) == (2, 2)  # repeat success never creates another summit ordinal
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute("UPDATE BEGEHUNGEN SET DATUM = NULL WHERE ID IN (5005, 5003)")
+    assert progress(101) == (None, 2)  # undated successes still count
+    assert progress(100) == (1, 1)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute("UPDATE SEILSCHAFT SET VERSUCH = 'T' WHERE BEGEHUNG_ID = 5000 AND PERSON_ID = 1")
+    assert progress(100) == (None, 0)
+
+
+def test_gipfel_owner_progress_ownerless(ownerless_client):
+    g = ownerless_client.get("/api/gipfel/100").json()
+    assert g["OWNER_GIPFEL_NR"] is None and g["OWNER_N_BEGEHUNGEN"] is None
+
+
 def test_hierarchy_detail_endpoints_and_ancestors(client):
     _seed_hierarchy_db()
     con = sqlite3.connect(backend.get_db_path())
