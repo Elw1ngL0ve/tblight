@@ -1,8 +1,10 @@
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { createBrowserHistory } from '@tanstack/react-router'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as fx from '../test/fixtures.ts'
-import { currentUrl, mockApi, renderApp, requestUrl } from '../test/render.tsx'
+import { currentUrl, mockApi, renderApp, requestUrl, testQueryClient } from '../test/render.tsx'
+import { App } from '../App.tsx'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -41,16 +43,289 @@ const treeRequests = (spy: ReturnType<typeof api>) =>
     .filter((u) => u.pathname === '/api/wege/tree')
 
 async function choose(user: ReturnType<typeof userEvent.setup>, field: RegExp, option: string) {
-  await user.click(screen.getByRole('button', { name: field }))
+  const control = screen.getAllByRole('button', { name: field }).find((button) => button.getAttribute('aria-haspopup') === 'listbox')
+  expect(control).toBeDefined()
+  await user.click(control!)
   await user.click(await screen.findByRole('option', { name: option }))
 }
 
 async function expandTreeRow(user: ReturnType<typeof userEvent.setup>, tree: HTMLElement, label: string) {
   const row = within(tree).getByText(label).closest('[role="row"]') as HTMLElement
-  await user.click(within(row).getByRole('button'))
+  await user.click(within(row).getAllByRole('button').find((button) => button.getAttribute('slot') === 'chevron')!)
 }
 
 describe('Wege view', () => {
+  it('keeps unsaved edits on cancelled navigation and discards only after confirmation', async () => {
+    const spy = api({ '/begehungen/tree': { level: 'year', items: [] }, '/q': [], '/status': [], '/gipfeltypen': [], '/gipfelgruppen': [] })
+    const user = userEvent.setup()
+    const { history } = renderApp('/wege?sel=gipfel%3A88')
+    const panel = await screen.findByRole('complementary', { name: 'Schrammtorwächter' })
+    await user.click(within(panel).getByRole('button', { name: 'Bearbeiten' }))
+    await user.clear(within(panel).getByRole('textbox', { name: 'Name' }))
+    await user.type(within(panel).getByRole('textbox', { name: 'Name' }), 'Unsaved summit')
+    await user.click(screen.getByRole('link', { name: 'Begehungen' }))
+    const warning = await screen.findByRole('dialog', { name: 'Ungespeicherte Änderungen verwerfen?' })
+    await user.click(within(warning).getByRole('button', { name: 'Weiter bearbeiten' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(currentUrl(history)).toBe('/wege?sel=gipfel%3A88')
+    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('Unsaved summit')
+    await user.click(screen.getByRole('link', { name: 'Begehungen' }))
+    await user.click(await screen.findByRole('button', { name: 'Änderungen verwerfen' }))
+    await waitFor(() => expect(currentUrl(history)).toBe('/begehungen'))
+    expect(spy.mock.calls.filter(([input]) => input instanceof Request && input.method === 'PUT')).toHaveLength(0)
+  })
+
+  it('protects dirty edits from pane closing and replacing them with root creation', async () => {
+    api()
+    const user = userEvent.setup()
+    const { history } = renderApp('/wege?sel=region%3A1&q=keep')
+    const panel = await screen.findByRole('complementary', { name: 'Sächsische Schweiz' })
+    await user.click(within(panel).getByRole('button', { name: 'Bearbeiten' }))
+    await user.clear(within(panel).getByRole('textbox', { name: 'Name' }))
+    await user.type(within(panel).getByRole('textbox', { name: 'Name' }), 'Draft')
+    await user.click(within(panel).getByRole('button', { name: 'Schließen' }))
+    await user.click(await screen.findByRole('button', { name: 'Weiter bearbeiten' }))
+    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('Draft')
+    await user.click(screen.getByRole('button', { name: '+ Land' }))
+    await user.click(await screen.findByRole('button', { name: 'Änderungen verwerfen' }))
+    await screen.findByRole('complementary', { name: 'Land anlegen' })
+    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('')
+    expect(currentUrl(history)).toContain('sel=region%3A1')
+  })
+
+  it('blocks browser Back for unsaved route edits without changing history until confirmed', async () => {
+    api({ '/gipfel': fx.page(fx.gipfelList) })
+    const user = userEvent.setup()
+    const previous = { url: window.location.href, state: window.history.state as unknown }
+    window.history.replaceState(null, '', '/wege?sel=gipfel%3A88')
+    const history = createBrowserHistory()
+    const mounted = render(<App queryClient={testQueryClient()} history={history} lang="de" />)
+    try {
+      const summit = await screen.findByRole('complementary', { name: 'Schrammtorwächter' })
+      await user.click(within(summit).getByText('Alter Weg'))
+      const route = await screen.findByRole('complementary', { name: 'Alter Weg' })
+      history.flush()
+      await user.click(within(route).getByRole('button', { name: 'Bearbeiten' }))
+      await user.clear(within(route).getByRole('textbox', { name: 'Name' }))
+      await user.type(within(route).getByRole('textbox', { name: 'Name' }), 'Draft route')
+      act(() => history.back())
+      await user.click(await screen.findByRole('button', { name: 'Weiter bearbeiten' }))
+      await waitFor(() => expect(window.location.search).toBe('?sel=weg%3A7'))
+      expect(currentUrl(history)).toBe('/wege?sel=weg%3A7')
+      expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('Draft route')
+      const unload = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(unload)
+      expect(unload.defaultPrevented).toBe(true)
+      act(() => history.back())
+      await user.click(await screen.findByRole('button', { name: 'Änderungen verwerfen' }))
+      await screen.findByRole('complementary', { name: 'Schrammtorwächter' })
+      expect(currentUrl(history)).toBe('/wege?sel=gipfel%3A88')
+      act(() => history.forward())
+      await screen.findByRole('complementary', { name: 'Alter Weg' })
+      expect(screen.queryByRole('textbox', { name: 'Name' })).not.toBeInTheDocument()
+      const cleanUnload = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(cleanUnload)
+      expect(cleanUnload.defaultPrevented).toBe(false)
+    } finally {
+      mounted.unmount()
+      history.destroy()
+      window.history.replaceState(previous.state, '', previous.url)
+    }
+  })
+
+  it('does not lose a summit draft when its read query fails during refetch', async () => {
+    let fail = false
+    const spy = api({ '/q': [], '/status': [], '/gipfeltypen': [], '/gipfelgruppen': [] })
+    const original = spy.getMockImplementation()!
+    spy.mockImplementation(async (input, init) => fail && requestUrl(input).pathname === '/api/gipfel/88'
+      ? new Response(JSON.stringify({ detail: 'Refetch failed' }), { status: 503 }) : original(input, init))
+    const user = userEvent.setup()
+    const { queryClient } = renderApp('/wege?sel=gipfel%3A88')
+    const panel = await screen.findByRole('complementary', { name: 'Schrammtorwächter' })
+    await user.click(within(panel).getByRole('button', { name: 'Bearbeiten' }))
+    await user.clear(within(panel).getByRole('textbox', { name: 'Name' }))
+    await user.type(within(panel).getByRole('textbox', { name: 'Name' }), 'Draft')
+    fail = true
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: ['gipfel', 'detail', 88] }) })
+    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('Draft')
+    await user.click(within(panel).getByRole('button', { name: 'Schließen' }))
+    expect(await screen.findByRole('dialog', { name: 'Ungespeicherte Änderungen verwerfen?' })).toBeInTheDocument()
+  })
+
+  it('prevents discarding during save and cancels stale navigation after a successful write', async () => {
+    let finish: ((response: Response) => void) | undefined
+    const spy = api()
+    const original = spy.getMockImplementation()!
+    spy.mockImplementation(async (input, init) => input instanceof Request && input.method === 'PUT'
+      ? new Promise<Response>((resolve) => { finish = resolve }) : original(input, init))
+    const user = userEvent.setup()
+    const { history } = renderApp('/wege?sel=region%3A1')
+    const panel = await screen.findByRole('complementary', { name: 'Sächsische Schweiz' })
+    await user.click(within(panel).getByRole('button', { name: 'Bearbeiten' }))
+    await user.clear(within(panel).getByRole('textbox', { name: 'Name' }))
+    await user.type(within(panel).getByRole('textbox', { name: 'Name' }), 'Saved region')
+    await user.click(within(panel).getByRole('button', { name: 'Speichern' }))
+    await user.click(screen.getByRole('link', { name: 'Begehungen' }))
+    const warning = await screen.findByRole('dialog', { name: 'Ungespeicherte Änderungen verwerfen?' })
+    expect(within(warning).getByRole('button', { name: 'Änderungen verwerfen' })).toBeDisabled()
+    await act(async () => { finish?.(new Response(JSON.stringify({ ...fx.regionDetail, REGION: 'Saved region' }), { status: 200 })) })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(currentUrl(history)).toBe('/wege?sel=region%3A1')
+  })
+
+  it.each([
+    { selection: 'land:34', name: 'Deutschland', parent: undefined },
+    { selection: 'region:1', name: 'Sächsische Schweiz', parent: 'land:34' },
+    { selection: 'gebiet:12', name: 'Schrammsteine', parent: 'region:1' },
+    { selection: 'gruppe:40', name: 'Gruppe am Falkenstein', parent: 'gebiet:12' },
+    { selection: 'gipfel:88', name: 'Schrammtorwächter', parent: 'gebiet:12' },
+    { selection: 'weg:7', name: 'Alter Weg', parent: 'gipfel:88' },
+  ])('confirms deletion of $selection twice and selects its surviving context', async ({ selection, name, parent }) => {
+    const spy = api()
+    const original = spy.getMockImplementation()!
+    const calls: boolean[] = []
+    spy.mockImplementation(async (input, init) => {
+      if (input instanceof Request && input.method === 'DELETE') {
+        const forced = requestUrl(input).searchParams.get('force') === 'true'
+        calls.push(forced)
+        return new Response(JSON.stringify(forced ? { deleted: { WEGE: 2 } } : { detail: { dependents: { WEGE: 2 } } }), { status: forced ? 200 : 409 })
+      }
+      return original(input, init)
+    })
+    const user = userEvent.setup()
+    const { history } = renderApp(`/wege?q=keep&mine=1&sel=${encodeURIComponent(selection)}`)
+    const panel = await screen.findByRole('complementary', { name })
+    await user.click(within(panel).getByRole('button', { name: 'Löschen' }))
+    expect(calls).toEqual([])
+    await user.click(await screen.findByRole('button', { name: 'Löschen bestätigen' }))
+    await screen.findByRole('button', { name: 'Abhängige Daten mitlöschen' })
+    expect(calls).toEqual([false])
+    await user.click(screen.getByRole('button', { name: 'Abhängige Daten mitlöschen' }))
+    await waitFor(() => expect(new URL(currentUrl(history), 'http://localhost').searchParams.get('sel')).toBe(parent ?? null))
+    expect(calls).toEqual([false, true])
+    expect(new URL(currentUrl(history), 'http://localhost').searchParams.get('q')).toBe('keep')
+    expect(new URL(currentUrl(history), 'http://localhost').searchParams.get('mine')).toBe('1')
+  })
+
+  it('edits a route inline without resubmitting read-only or unresolved attributes', async () => {
+    let data = fx.wegDetail
+    const spy = api({ '/wege/7': () => data, '/gipfel': fx.page(fx.gipfelList), '/wegetypen': [],
+      '/q': [], '/si': [], '/grdsprung': [], '/ausrichtung': [], '/status': [], '/wertungheini': [], '/wertungkkf': [],
+      '/a': [], '/c': [], '/e': [], '/info': [], '/lage': [], '/n': [], '/s': [] })
+    const original = spy.getMockImplementation()!
+    spy.mockImplementation(async (input, init) => {
+      if (input instanceof Request && input.method === 'PUT' && requestUrl(input).pathname === '/api/wege/7') {
+        const payload = await input.clone().json() as { WEG: string }
+        data = { ...data, WEG: payload.WEG }
+        return new Response(JSON.stringify(data), { status: 200 })
+      }
+      return original(input, init)
+    })
+    const user = userEvent.setup()
+    const { history } = renderApp('/wege?sel=weg%3A7')
+    const panel = await screen.findByRole('complementary', { name: 'Alter Weg' })
+    await user.click(within(panel).getByRole('button', { name: 'Bearbeiten' }))
+    await user.clear(within(panel).getByRole('textbox', { name: 'Name' }))
+    await user.type(within(panel).getByRole('textbox', { name: 'Name' }), 'Renamed route')
+    await user.click(within(panel).getByRole('button', { name: 'Speichern' }))
+    await screen.findByRole('complementary', { name: 'Renamed route' })
+    expect(currentUrl(history)).toBe('/wege?sel=weg%3A7')
+    const request = spy.mock.calls.find(([input]) => input instanceof Request && input.method === 'PUT')![0] as Request
+    expect(await request.json()).toEqual({ WEG: 'Renamed route', GIPFEL_ID: 88 })
+  })
+
+  it('edits a region inline and clears only incompatible country scope after a move', async () => {
+    let moved = false
+    const updated = { ...fx.regionDetail, LAND_ID: 33, LAND: 'Tschechische Republik' }
+    const spy = api({ '/regionen/1': () => moved ? updated : fx.regionDetail })
+    const original = spy.getMockImplementation()!
+    spy.mockImplementation(async (input, init) => {
+      if (input instanceof Request && input.method === 'PUT' && requestUrl(input).pathname === '/api/regionen/1') {
+        moved = true
+        return new Response(JSON.stringify(updated), { status: 200 })
+      }
+      return original(input, init)
+    })
+    const user = userEvent.setup()
+    const { history } = renderApp('/wege?land=34&region=1&q=keep&mine=1&sel=region%3A1')
+    const panel = await screen.findByRole('complementary', { name: 'Sächsische Schweiz' })
+    await user.click(within(panel).getByRole('button', { name: 'Bearbeiten' }))
+    await user.selectOptions(within(panel).getByRole('combobox', { name: 'Land' }), '33')
+    await user.click(within(panel).getByRole('button', { name: 'Speichern' }))
+    await waitFor(() => expect(new URL(currentUrl(history), 'http://localhost').searchParams.has('land')).toBe(false))
+    const params = new URL(currentUrl(history), 'http://localhost').searchParams
+    expect(params.get('region')).toBe('1')
+    expect(params.get('q')).toBe('keep')
+    expect(params.get('mine')).toBe('1')
+    expect(params.get('sel')).toBe('region:1')
+    expect(screen.getByRole('navigation', { name: 'Hierarchiepfad' })).toHaveTextContent('Tschechische Republik')
+  })
+
+  it.each([
+    { selection: 'land:34', action: '+ Region', parent: 34 },
+    { selection: 'region:1', action: '+ Gebiet', parent: 1 },
+    { selection: 'gebiet:12', action: '+ Gipfelgruppe', parent: 12 },
+    { selection: 'gebiet:12', action: '+ Gipfel', parent: 12 },
+    { selection: 'gruppe:40', action: '+ Gipfel', parent: 12 },
+    { selection: 'gipfel:88', action: '+ Weg', parent: 88 },
+  ])('prefills parent context for $action from $selection', async ({ selection, action, parent }) => {
+    const spy = api()
+    const user = userEvent.setup()
+    renderApp(`/wege?sel=${encodeURIComponent(selection)}`)
+    await user.click(await screen.findByRole('button', { name: action }))
+    expect(screen.getByRole('textbox', { name: /^Übergeordnet/ })).toHaveValue(String(parent))
+    expect(screen.queryByRole('textbox', { name: 'Gipfelgruppe' })?.getAttribute('value')).toBe(selection === 'gruppe:40' ? '40' : undefined)
+    await user.click(screen.getByRole('button', { name: 'Abbrechen' }))
+    expect(spy.mock.calls.filter(([input]) => input instanceof Request && input.method === 'POST')).toHaveLength(0)
+  })
+
+  it('creates a country from root and selects its empty detail and tree node', async () => {
+    let created = false
+    const country = { ...fx.landDetail, ID: 501, LAND: 'New country', NKZ: 'NL', N_REGIONEN: 0, N_WEGE: 0, regionen: [] }
+    const spy = api({
+      '/laender/501': country,
+      '/wege/tree': (url: URL) => {
+        const branch = fx.wegTree(url)
+        return created && branch.level === 'land' ? { ...branch, items: [...branch.items, { ID: 501, LAND: 'New country', N_WEGE: 0 }] } : branch
+      },
+    })
+    const original = spy.getMockImplementation()!
+    spy.mockImplementation(async (input, init) => {
+      if (input instanceof Request && input.method === 'POST' && requestUrl(input).pathname === '/api/laender') {
+        created = true
+        return new Response(JSON.stringify(country), { status: 201 })
+      }
+      return original(input, init)
+    })
+    const user = userEvent.setup()
+    const { history } = renderApp('/wege')
+    await user.click(await screen.findByRole('button', { name: '+ Land' }))
+    await user.type(screen.getByRole('textbox', { name: 'Name' }), 'New country')
+    await user.type(screen.getByRole('textbox', { name: 'Länderkennzeichen' }), 'NL')
+    await user.click(screen.getByRole('button', { name: 'Speichern' }))
+    await screen.findByRole('complementary', { name: 'New country' })
+    expect(currentUrl(history)).toBe('/wege?sel=land%3A501')
+    const tree = screen.getByRole('treegrid', { name: 'Wege nach Hierarchie' })
+    expect(await within(tree).findByText('New country')).toBeInTheDocument()
+  })
+
+  it('selects a created route excluded by owner filtering without changing filters', async () => {
+    const route = { ...fx.wegDetail, ID: 501, WEG: 'New route', GRDX: null, GRAD_TEXT: null, begehungen: [] }
+    const spy = api({ '/wege/501': route })
+    const original = spy.getMockImplementation()!
+    spy.mockImplementation(async (input, init) => input instanceof Request && input.method === 'POST' && requestUrl(input).pathname === '/api/wege'
+      ? new Response(JSON.stringify(route), { status: 201 }) : original(input, init))
+    const user = userEvent.setup()
+    const { history } = renderApp('/wege?mine=1&sel=gipfel%3A88')
+    await user.click(await screen.findByRole('button', { name: '+ Weg' }))
+    await user.type(screen.getByRole('textbox', { name: 'Name' }), 'New route')
+    await user.click(screen.getByRole('button', { name: 'Speichern' }))
+    await screen.findByRole('complementary', { name: 'New route' })
+    expect(currentUrl(history)).toBe('/wege?mine=1&sel=weg%3A501')
+    expect(await screen.findByText(/durch die aktiven Filter ausgeblendet/)).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: 'Nur meine Begehungen' })).toBeChecked()
+  })
+
   it('lazily expands via chevrons and selects any level into the inline master-detail pane', async () => {
     const spy = api()
     const user = userEvent.setup()
@@ -199,7 +474,7 @@ describe('Wege view', () => {
 
     await user.click(within(viewSwitch).getByRole('radio', { name: 'Liste' }))
     await waitFor(() => expect(currentUrl(history)).toBe('/wege?grdmin=5&view=list'))
-    await screen.findByRole('table', { name: 'Wege' })
+    await screen.findByRole('grid', { name: 'Wege' })
 
     await user.click(within(viewSwitch).getByRole('radio', { name: 'Baum' }))
     await waitFor(() => expect(currentUrl(history)).toBe('/wege?grdmin=5'))
@@ -231,7 +506,7 @@ describe('Wege view', () => {
     })
     const user = userEvent.setup()
     const { history } = renderApp('/wege?view=list')
-    await screen.findByRole('table', { name: 'Wege' })
+    await screen.findByRole('grid', { name: 'Wege' })
 
     await choose(user, /Land$/, 'Deutschland')
     await user.click(screen.getByRole('button', { name: /Region$/ }))
@@ -257,7 +532,7 @@ describe('Wege view', () => {
   it('lists routes with country, region, area, grade, quality symbol, tags and ascent count', async () => {
     api()
     renderApp('/wege?view=list')
-    const table = await screen.findByRole('table', { name: 'Wege' })
+    const table = await screen.findByRole('grid', { name: 'Wege' })
     const row = within(table).getByText('Alter Weg').closest('tr')!
     expect(row).toHaveTextContent('Deutschland')
     expect(row).toHaveTextContent('Sächsische Schweiz')
@@ -277,7 +552,7 @@ describe('Wege view', () => {
     const spy = api()
     const user = userEvent.setup()
     const { history } = renderApp('/wege?view=list')
-    await screen.findByRole('table', { name: 'Wege' })
+    await screen.findByRole('grid', { name: 'Wege' })
     await choose(user, /Grad von/, 'IV')
     await choose(user, /Grad bis/, 'VI')
     await user.click(screen.getByRole('button', { name: 'Filtern' }))
@@ -295,7 +570,7 @@ describe('Wege view', () => {
     api()
     const user = userEvent.setup()
     const { history } = renderApp('/wege?view=list')
-    await screen.findByRole('table', { name: 'Wege' })
+    await screen.findByRole('grid', { name: 'Wege' })
     await user.type(screen.getByRole('searchbox', { name: 'Suche' }), 'Kante{Enter}')
     await waitFor(() => expect(currentUrl(history)).toBe('/wege?view=list&q=Kante'))
   })
@@ -303,7 +578,7 @@ describe('Wege view', () => {
   it('Reload restores filtered page (backward-compatible deep link with page)', async () => {
     const spy = api()
     renderApp('/wege?gebiet=12&grdmin=5&grdmax=9&page=3')
-    await screen.findByRole('table', { name: 'Wege' })
+    await screen.findByRole('grid', { name: 'Wege' })
     const req = wegeRequests(spy).at(-1)!
     expect(Object.fromEntries(req.searchParams)).toEqual({
       page: '3',
@@ -322,7 +597,7 @@ describe('Wege view', () => {
     api()
     const user = userEvent.setup()
     const { history } = renderApp('/wege?gebiet=12&view=list')
-    await screen.findByRole('table', { name: 'Wege' })
+    await screen.findByRole('grid', { name: 'Wege' })
     await user.click(screen.getByRole('button', { name: 'Nächste Seite' }))
     await waitFor(() => expect(currentUrl(history)).toBe('/wege?gebiet=12&view=list&page=2'))
   })
@@ -391,8 +666,9 @@ describe('Wege view', () => {
     api()
     const user = userEvent.setup()
     renderApp('/wege?view=list', { lang: 'en' })
-    const table = await screen.findByRole('table', { name: 'Routes' })
+    const table = await screen.findByRole('grid', { name: 'Routes' })
     expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+      'Order',
       'Country',
       'Region',
       'Area',
@@ -408,7 +684,7 @@ describe('Wege view', () => {
     for (const tag of ['Kamin', 'Riss', 'Ring']) expect(within(row).getByText(tag)).toHaveClass('tag')
     expect(screen.getByText('160 entries')).toBeInTheDocument()
     for (const label of [/Country$/, /Region$/, /Area$/, /Grade from$/, /Grade to$/]) {
-      expect(screen.getByRole('button', { name: label })).toBeInTheDocument()
+      expect(screen.getAllByRole('button', { name: label }).some((button) => button.getAttribute('aria-haspopup') === 'listbox')).toBe(true)
     }
     expect(screen.getByRole('searchbox', { name: 'Search' })).toHaveAttribute('placeholder', 'Route or summit name…')
     expect(screen.getByRole('checkbox', { name: 'Only my ascents' })).toBeInTheDocument()
@@ -486,7 +762,7 @@ describe('Wege view', () => {
     })
     const { history } = renderApp('/wege?view=list&sel=weg%3A7')
 
-    const table = await screen.findByRole('table', { name: 'Wege' })
+    const table = await screen.findByRole('grid', { name: 'Wege' })
     expect(table).toHaveTextContent('2 / IV [4-]')
     expect(within(table).getByText('Westkante').closest('tr')!).toHaveTextContent('3')
 

@@ -3,8 +3,13 @@ import * as api from './endpoints.ts'
 import type {
   BegehungenParams,
   BegehungenTreeParams,
+  BegehungInput,
+  EditLookupName,
   GipfelParams,
+  HierarchyDeleteRequest,
+  HierarchySaveRequest,
   PersonInput,
+  ReorderRequest,
   TagesnotizCreateInput,
   TagesnotizUpdateInput,
   TemporalFilterParams,
@@ -31,8 +36,18 @@ export const queries = {
     queryOptions({ queryKey: ['gebiete', 'detail', id], queryFn: ({ signal }) => api.fetchGebietDetail(id, signal) }),
   gruppeDetail: (id: number) =>
     queryOptions({ queryKey: ['gipfelgruppen', 'detail', id], queryFn: ({ signal }) => api.fetchGruppeDetail(id, signal) }),
+  gruppen: (gebietId?: number) =>
+    queryOptions({ queryKey: ['gipfelgruppen', 'list', gebietId], queryFn: ({ signal }) => api.fetchGruppen(gebietId, signal), ...STATIC_LOOKUP }),
+  editLookup: (name: EditLookupName) =>
+    queryOptions({ queryKey: ['edit-lookups', name], queryFn: ({ signal }) => api.fetchEditLookup(name, signal), ...STATIC_LOOKUP }),
   grades: () =>
     queryOptions({ queryKey: ['grades'], queryFn: ({ signal }) => api.fetchGrades(signal), ...STATIC_LOOKUP }),
+  gipfeltypen: () =>
+    queryOptions({ queryKey: ['gipfeltypen'], queryFn: ({ signal }) => api.fetchGipfeltypen(signal), ...STATIC_LOOKUP }),
+  wegetypen: () =>
+    queryOptions({ queryKey: ['wegetypen'], queryFn: ({ signal }) => api.fetchWegetypen(signal), ...STATIC_LOOKUP }),
+  begart: () => queryOptions({ queryKey: ['begart'], queryFn: ({ signal }) => api.fetchBegart(signal), ...STATIC_LOOKUP }),
+  begstil: () => queryOptions({ queryKey: ['begstil'], queryFn: ({ signal }) => api.fetchBegstil(signal), ...STATIC_LOOKUP }),
   personen: () =>
     queryOptions({ queryKey: ['personen'], queryFn: ({ signal }) => api.fetchPersonen(signal), ...STATIC_LOOKUP }),
   personDetail: (id: number) =>
@@ -101,6 +116,8 @@ export const useRegionDetail = (id: number) => useQuery(queries.regionDetail(id)
 export const useGebiete = () => useQuery(queries.gebiete())
 export const useGebietDetail = (id: number) => useQuery(queries.gebietDetail(id))
 export const useGruppeDetail = (id: number) => useQuery(queries.gruppeDetail(id))
+export const useGruppen = (gebietId?: number) => useQuery(queries.gruppen(gebietId))
+export const useEditLookup = (name: EditLookupName) => useQuery(queries.editLookup(name))
 export const useGrades = () => useQuery(queries.grades())
 export const usePersonen = () => useQuery(queries.personen())
 export const usePersonDetail = (id: number) => useQuery(queries.personDetail(id))
@@ -118,6 +135,42 @@ export const useBegehungenDay = (year: number, month: number, day: number, param
 export const useBegehungDetail = (id: number) => useQuery(queries.begehungDetail(id))
 export const useStats = () => useQuery(queries.stats())
 export const useBackupStatus = () => useQuery(queries.backupStatus())
+
+function invalidateLogbook(qc: ReturnType<typeof useQueryClient>) {
+  for (const key of ['laender', 'regionen', 'gebiete', 'gipfelgruppen', 'gipfel', 'wege', 'begehungen', 'personen', 'owner', 'stats', 'backup']) {
+    void qc.invalidateQueries({ queryKey: [key] })
+  }
+}
+
+export function useSaveHierarchy() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (request: HierarchySaveRequest) => api.saveHierarchy(request), onSuccess: () => invalidateLogbook(qc) })
+}
+
+export function useDeleteHierarchy() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (request: HierarchyDeleteRequest) => api.deleteHierarchy(request), onSuccess: () => invalidateLogbook(qc) })
+}
+
+export function useCreateBegehung() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (payload: BegehungInput) => api.createBegehung(payload), onSuccess: () => invalidateLogbook(qc) })
+}
+
+export function useUpdateBegehung() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: ({ id, payload }: { id: number; payload: BegehungInput }) => api.updateBegehung(id, payload), onSuccess: () => invalidateLogbook(qc) })
+}
+
+export function useDeleteBegehung() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: ({ id, force = false }: { id: number; force?: boolean }) => api.deleteBegehung(id, force), onSuccess: () => invalidateLogbook(qc) })
+}
+
+export function useReorderEntity() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (request: ReorderRequest) => api.reorderEntity(request), onSuccess: () => invalidateLogbook(qc) })
+}
 
 export function useCreateTagesnotiz() {
   const qc = useQueryClient()

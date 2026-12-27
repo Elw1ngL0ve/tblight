@@ -115,12 +115,15 @@ npm run test        # Vitest + Testing Library
 npm run build       # production build into frontend/dist/
 ```
 
+When running the frontend suite alongside other heavy work on Windows, use `npm run test -- --maxWorkers=2` to bound jsdom worker contention. This changes scheduling only, not assertions or timeouts; the full suite passed with bounded workers after an unbounded concurrent run hit timing failures.
+
 ### OpenAPI Contract & Code Generation
 
 `app.py` and `api_models.py` are the single source of truth for all `/api/` request parameters, request bodies, and response shapes:
 
 - `py scripts/export_openapi.py` exports `frontend/src/api/openapi.generated.json` offline (no running server or `TB6.sqlite` required).
 - `npm run codegen` (automatically invoked before `dev`, `typecheck`, `test`, and `build`) refreshes `openapi.generated.json` from `app.py` locally and runs `openapi-typekit` to generate `frontend/src/api/schema.generated.ts`. Both generated files are git-ignored.
+- Codegen uses `--default-non-nullable false`: a default value does not make an optional request property required. OpenAPI's `required` arrays remain authoritative, allowing omission-preserving edits and backend-default flags without hand-written type overrides.
 - Pass `--from-file` (or set `TB_SKIP_OPENAPI_EXPORT=1` / `CI=true`) to generate TypeScript types from an already-exported `openapi.generated.json` without invoking Python — this is how `setup_env.*` and CI avoid exporting the schema twice (`test` exports once as an artifact; `frontend` downloads it and runs `openapi-typekit` only).
 
 ## Canonical Schema Maintenance

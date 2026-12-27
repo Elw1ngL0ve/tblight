@@ -1,19 +1,27 @@
 import { useGipfelDetail } from '../api/queries.ts'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
+import { Button } from 'react-aria-components'
 import type { GipfelDetail, GipfelWeg } from '../api/types.ts'
 import { Rating, RouteGrade, Tag } from '../components/Badges.tsx'
-import { DataTable } from '../components/DataTable.tsx'
+import { OrderedTable } from '../components/OrderedTable.tsx'
 import { DetailPanel, DetailSection, KeyValue, type DetailPanelMode } from '../components/DetailPanel.tsx'
 import { Empty, QueryView } from '../components/StateViews.tsx'
 import { formatCoordinate, formatCount, formatRecurringInterval, orDash, qualityLabel, qualitySymbol } from '../domain/format.ts'
 import { useI18n, type I18n } from '../i18n/LocaleProvider.tsx'
 import styles from './GipfelDetailPanel.module.css'
+import editStyles from '../components/EditControls.module.css'
+import { SummitEditor } from './SummitEditor.tsx'
+import type { HierarchyPathSource } from '../domain/hierarchy.ts'
+import { HierarchyDeleteAction } from './HierarchyDeleteAction.tsx'
 
 interface Props {
   id: number
   onClose: () => void
   onOpenWeg: (wegId: number) => void
   mode?: DetailPanelMode
+  actions?: ReactNode
+  onMoved?: (path: HierarchyPathSource) => void
+  onDeleted?: () => void
 }
 
 function metadataItems(g: GipfelDetail, t: I18n['t'], locale: string): [string, ReactNode][] {
@@ -32,10 +40,11 @@ function metadataItems(g: GipfelDetail, t: I18n['t'], locale: string): [string, 
   return items
 }
 
-export function GipfelDetailPanel({ id, onClose, onOpenWeg, mode = 'modal' }: Props) {
+export function GipfelDetailPanel({ id, onClose, onOpenWeg, mode = 'modal', actions, onMoved, onDeleted }: Props) {
   const { t, tn, locale } = useI18n()
   const query = useGipfelDetail(id)
   const g = query.data
+  const [editing, setEditing] = useState<GipfelDetail | null>(null)
 
   const locationParts = [g?.GRUPPE, g?.GEBIET, g?.REGION].filter((part): part is string => Boolean(part))
 
@@ -43,6 +52,7 @@ export function GipfelDetailPanel({ id, onClose, onOpenWeg, mode = 'modal' }: Pr
     <DetailPanel
       isOpen
       mode={mode}
+      actions={editing ? undefined : <div className={editStyles.actions}>{actions}<Button type="button" className={editStyles.button} isDisabled={!g?.ID} onPress={() => { if (g?.ID) setEditing(g) }}>{t('edit.edit')}</Button>{g?.ID ? <HierarchyDeleteAction entity="gipfel" id={g.ID} name={g.GIPFEL} onDeleted={onDeleted ?? onClose} /> : null}</div>}
       onClose={onClose}
       title={g?.GIPFEL ?? (query.isPending ? t('state.loading') : t('gipfel.title'))}
       subtitle={
@@ -55,7 +65,7 @@ export function GipfelDetailPanel({ id, onClose, onOpenWeg, mode = 'modal' }: Pr
         ) : undefined
       }
     >
-      <QueryView query={query}>
+      {editing ? <SummitEditor detail={editing} onCancel={() => setEditing(null)} onSaved={(path, moved) => { setEditing(null); if (moved) onMoved?.(path) }} /> : <QueryView query={query}>
         {(gipfel) => {
           if (!gipfel.ID) return <Empty>{t('gipfel.notFound')}</Empty>
           const items = metadataItems(gipfel, t, locale)
@@ -76,7 +86,9 @@ export function GipfelDetailPanel({ id, onClose, onOpenWeg, mode = 'modal' }: Pr
               ) : null}
               {items.length ? <DetailSection title={t('detail.overview')}><KeyValue items={items} /></DetailSection> : null}
               <DetailSection title={t('gipfel.routes', { count: gipfel.wege.length })}>
-                <DataTable<GipfelWeg>
+                <OrderedTable<GipfelWeg>
+                  position={(w) => ({ entity: 'wege', id: w.ID, parentId: id })}
+                  textValue={(w) => orDash(w.WEG)}
                   label={t('gipfel.routesTable')}
                   rows={gipfel.wege}
                   rowKey={(w) => w.ID}
@@ -108,7 +120,7 @@ export function GipfelDetailPanel({ id, onClose, onOpenWeg, mode = 'modal' }: Pr
             </>
           )
         }}
-      </QueryView>
+      </QueryView>}
     </DetailPanel>
   )
 }

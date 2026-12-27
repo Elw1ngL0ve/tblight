@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
+import { Button } from 'react-aria-components'
 import {
   queries,
   useGebietDetail,
@@ -9,12 +10,18 @@ import {
 } from '../api/queries.ts'
 import type {
   ChildGipfelItem,
+  LandDetail,
+  RegionDetail,
+  GebietDetail,
+  GruppeDetail,
   LandRegionItem,
   RegionGebietItem,
   WegeTreeGruppeItem,
+  HierarchyEntity,
 } from '../api/types.ts'
 import { Rating, Tag } from '../components/Badges.tsx'
 import { DataTable } from '../components/DataTable.tsx'
+import { OrderedTable } from '../components/OrderedTable.tsx'
 import { DetailPanel, DetailSection, KeyValue, type DetailPanelMode } from '../components/DetailPanel.tsx'
 import { Empty, QueryView } from '../components/StateViews.tsx'
 import { formatCount, qualityLabel } from '../domain/format.ts'
@@ -23,6 +30,10 @@ import type { HierarchyLevel, ParsedNodeKey } from '../domain/search.ts'
 import { useI18n } from '../i18n/LocaleProvider.tsx'
 import { GipfelDetailPanel } from './GipfelDetailPanel.tsx'
 import { WegDetailPanel } from './WegDetailPanel.tsx'
+import { entityLabel } from './HierarchyCreatePanel.tsx'
+import editStyles from '../components/EditControls.module.css'
+import { UpperHierarchyEditor } from './UpperHierarchyEditor.tsx'
+import { HierarchyDeleteAction } from './HierarchyDeleteAction.tsx'
 
 type SelectNode = (level: HierarchyLevel, id: number) => void
 
@@ -31,26 +42,34 @@ function LandDetailPane({
   mode,
   onClose,
   onSelect,
+  actions,
+  onMoved,
+  onDeleted,
 }: {
   id: number
   mode: DetailPanelMode
   onClose: () => void
   onSelect: SelectNode
+  actions?: ReactNode
+  onMoved?: (path: HierarchyPathSource) => void
+  onDeleted?: () => void
 }) {
   const { t, locale } = useI18n()
   const fmt = (n: number) => formatCount(n, locale)
   const query = useLandDetail(id)
   const d = query.data
+  const [editing, setEditing] = useState<LandDetail | null>(null)
 
   return (
     <DetailPanel
       isOpen
       mode={mode}
+      actions={editing ? undefined : <div className={editStyles.actions}>{actions}<Button type="button" className={editStyles.button} isDisabled={!d?.ID} onPress={() => { if (d?.ID) setEditing(d) }}>{t('edit.edit')}</Button>{d?.ID ? <HierarchyDeleteAction entity="land" id={d.ID} name={d.LAND} onDeleted={onDeleted ?? onClose} /> : null}</div>}
       onClose={onClose}
       title={d?.LAND ?? (query.isPending ? t('state.loading') : t('land.title'))}
       subtitle={d?.ID && d.NKZ ? d.NKZ : undefined}
     >
-      <QueryView query={query}>
+      {editing ? <UpperHierarchyEditor request={{ entity: 'land', detail: editing }} onCancel={() => setEditing(null)} onSaved={(path, moved) => { setEditing(null); if (moved) onMoved?.(path) }} /> : <QueryView query={query}>
         {(land) =>
           !land.ID ? (
             <Empty>{t('land.notFound')}</Empty>
@@ -71,7 +90,9 @@ function LandDetailPane({
 
               {land.regionen.length ? (
                 <DetailSection title={t('detail.regions', { count: land.regionen.length })}>
-                  <DataTable<LandRegionItem>
+                  <OrderedTable<LandRegionItem>
+                    position={(r) => ({ entity: 'regionen', id: r.ID, parentId: id })}
+                    textValue={(r) => r.REGION}
                     label={t('detail.regionsTable')}
                     rows={land.regionen}
                     rowKey={(r) => r.ID}
@@ -87,7 +108,7 @@ function LandDetailPane({
             </>
           )
         }
-      </QueryView>
+      </QueryView>}
     </DetailPanel>
   )
 }
@@ -97,26 +118,34 @@ function RegionDetailPane({
   mode,
   onClose,
   onSelect,
+  actions,
+  onMoved,
+  onDeleted,
 }: {
   id: number
   mode: DetailPanelMode
   onClose: () => void
   onSelect: SelectNode
+  actions?: ReactNode
+  onMoved?: (path: HierarchyPathSource) => void
+  onDeleted?: () => void
 }) {
   const { t, locale } = useI18n()
   const fmt = (n: number) => formatCount(n, locale)
   const query = useRegionDetail(id)
   const d = query.data
+  const [editing, setEditing] = useState<RegionDetail | null>(null)
 
   return (
     <DetailPanel
       isOpen
       mode={mode}
+      actions={editing ? undefined : <div className={editStyles.actions}>{actions}<Button type="button" className={editStyles.button} isDisabled={!d?.ID} onPress={() => { if (d?.ID) setEditing(d) }}>{t('edit.edit')}</Button>{d?.ID ? <HierarchyDeleteAction entity="region" id={d.ID} name={d.REGION} onDeleted={onDeleted ?? onClose} /> : null}</div>}
       onClose={onClose}
       title={d?.REGION ?? (query.isPending ? t('state.loading') : t('region.title'))}
       subtitle={d?.ID && d.LAND ? d.LAND : undefined}
     >
-      <QueryView query={query}>
+      {editing ? <UpperHierarchyEditor request={{ entity: 'region', detail: editing }} onCancel={() => setEditing(null)} onSaved={(path, moved) => { setEditing(null); if (moved) onMoved?.(path) }} /> : <QueryView query={query}>
         {(region) =>
           !region.ID ? (
             <Empty>{t('region.notFound')}</Empty>
@@ -143,7 +172,9 @@ function RegionDetailPane({
 
               {region.gebiete.length ? (
                 <DetailSection title={t('detail.areas', { count: region.gebiete.length })}>
-                  <DataTable<RegionGebietItem>
+                  <OrderedTable<RegionGebietItem>
+                    position={(g) => ({ entity: 'gebiete', id: g.ID, parentId: id })}
+                    textValue={(g) => g.GEBIET}
                     label={t('detail.areasTable')}
                     rows={region.gebiete}
                     rowKey={(g) => g.ID}
@@ -159,7 +190,7 @@ function RegionDetailPane({
             </>
           )
         }
-      </QueryView>
+      </QueryView>}
     </DetailPanel>
   )
 }
@@ -167,14 +198,20 @@ function RegionDetailPane({
 function SummitChildTable({
   rows,
   onSelect,
+  areaId,
+  groupId = null,
 }: {
   rows: ChildGipfelItem[]
   onSelect: SelectNode
+  areaId: number | null
+  groupId?: number | null
 }) {
   const { t, locale } = useI18n()
   const fmt = (n: number) => formatCount(n, locale)
   return (
-    <DataTable<ChildGipfelItem>
+    <OrderedTable<ChildGipfelItem>
+      position={(g) => areaId == null ? null : ({ entity: 'gipfel', id: g.ID, parentId: areaId, gruppeId: groupId })}
+      textValue={(g) => g.GIPFEL}
       label={t('detail.summitsTable')}
       rows={rows}
       rowKey={(g) => g.ID}
@@ -207,27 +244,35 @@ function GebietDetailPane({
   mode,
   onClose,
   onSelect,
+  actions,
+  onMoved,
+  onDeleted,
 }: {
   id: number
   mode: DetailPanelMode
   onClose: () => void
   onSelect: SelectNode
+  actions?: ReactNode
+  onMoved?: (path: HierarchyPathSource) => void
+  onDeleted?: () => void
 }) {
   const { t, locale } = useI18n()
   const fmt = (n: number) => formatCount(n, locale)
   const query = useGebietDetail(id)
   const d = query.data
+  const [editing, setEditing] = useState<GebietDetail | null>(null)
   const subtitleParts = [d?.REGION, d?.LAND].filter((p): p is string => Boolean(p))
 
   return (
     <DetailPanel
       isOpen
       mode={mode}
+      actions={editing ? undefined : <div className={editStyles.actions}>{actions}<Button type="button" className={editStyles.button} isDisabled={!d?.ID} onPress={() => { if (d?.ID) setEditing(d) }}>{t('edit.edit')}</Button>{d?.ID ? <HierarchyDeleteAction entity="gebiet" id={d.ID} name={d.GEBIET} onDeleted={onDeleted ?? onClose} /> : null}</div>}
       onClose={onClose}
       title={d?.GEBIET ?? (query.isPending ? t('state.loading') : t('gebiet.title'))}
       subtitle={d?.ID && subtitleParts.length ? subtitleParts.join(' · ') : undefined}
     >
-      <QueryView query={query}>
+      {editing ? <UpperHierarchyEditor request={{ entity: 'gebiet', detail: editing }} onCancel={() => setEditing(null)} onSaved={(path, moved) => { setEditing(null); if (moved) onMoved?.(path) }} /> : <QueryView query={query}>
         {(gebiet) =>
           !gebiet.ID ? (
             <Empty>{t('gebiet.notFound')}</Empty>
@@ -280,13 +325,13 @@ function GebietDetailPane({
                       : t('detail.summits', { count: gebiet.gipfel.length })
                   }
                 >
-                  <SummitChildTable rows={gebiet.gipfel} onSelect={onSelect} />
+                  <SummitChildTable rows={gebiet.gipfel} onSelect={onSelect} areaId={gebiet.ID} />
                 </DetailSection>
               ) : null}
             </>
           )
         }
-      </QueryView>
+      </QueryView>}
     </DetailPanel>
   )
 }
@@ -296,27 +341,35 @@ function GruppeDetailPane({
   mode,
   onClose,
   onSelect,
+  actions,
+  onMoved,
+  onDeleted,
 }: {
   id: number
   mode: DetailPanelMode
   onClose: () => void
   onSelect: SelectNode
+  actions?: ReactNode
+  onMoved?: (path: HierarchyPathSource) => void
+  onDeleted?: () => void
 }) {
   const { t, locale } = useI18n()
   const fmt = (n: number) => formatCount(n, locale)
   const query = useGruppeDetail(id)
   const d = query.data
+  const [editing, setEditing] = useState<GruppeDetail | null>(null)
   const subtitleParts = [d?.GEBIET, d?.REGION].filter((p): p is string => Boolean(p))
 
   return (
     <DetailPanel
       isOpen
       mode={mode}
+      actions={editing ? undefined : <div className={editStyles.actions}>{actions}<Button type="button" className={editStyles.button} isDisabled={!d?.ID} onPress={() => { if (d?.ID) setEditing(d) }}>{t('edit.edit')}</Button>{d?.ID ? <HierarchyDeleteAction entity="gruppe" id={d.ID} name={d.GRUPPE} onDeleted={onDeleted ?? onClose} /> : null}</div>}
       onClose={onClose}
       title={d?.GRUPPE ?? (query.isPending ? t('state.loading') : t('gruppe.title'))}
       subtitle={d?.ID && subtitleParts.length ? subtitleParts.join(' · ') : undefined}
     >
-      <QueryView query={query}>
+      {editing ? <UpperHierarchyEditor request={{ entity: 'gruppe', detail: editing }} onCancel={() => setEditing(null)} onSaved={(path, moved) => { setEditing(null); if (moved) onMoved?.(path) }} /> : <QueryView query={query}>
         {(gruppe) =>
           !gruppe.ID ? (
             <Empty>{t('gruppe.notFound')}</Empty>
@@ -343,13 +396,13 @@ function GruppeDetailPane({
 
               {gruppe.gipfel.length ? (
                 <DetailSection title={t('detail.summits', { count: gruppe.gipfel.length })}>
-                  <SummitChildTable rows={gruppe.gipfel} onSelect={onSelect} />
+                  <SummitChildTable rows={gruppe.gipfel} onSelect={onSelect} areaId={gruppe.GEBIET_ID} groupId={gruppe.ID} />
                 </DetailSection>
               ) : null}
             </>
           )
         }
-      </QueryView>
+      </QueryView>}
     </DetailPanel>
   )
 }
@@ -359,24 +412,39 @@ export function HierarchyDetailPane({
   onClose,
   onSelect,
   mode = 'responsive',
+  onCreateChild,
+  onMoved,
+  onDeleted,
 }: {
   selected: ParsedNodeKey
   onClose: () => void
   onSelect: SelectNode
   mode?: DetailPanelMode
+  onCreateChild?: (entity: HierarchyEntity) => void
+  onMoved?: (path: HierarchyPathSource) => void
+  onDeleted?: () => void
 }) {
+  const { t } = useI18n()
+  const children: Record<HierarchyLevel, HierarchyEntity[]> = { land: ['region'], region: ['gebiet'], gebiet: ['gruppe', 'gipfel'], gruppe: ['gipfel'], gipfel: ['weg'], weg: [] }
+  const actions = onCreateChild ? <fieldset className={editStyles.actions} aria-label={t('edit.childActions')}>
+    {children[selected.level].map((entity) => <Button key={entity} type="button" className={editStyles.button} onPress={() => onCreateChild(entity)}>{t('edit.addEntity', { entity: entityLabel(t, entity) })}</Button>)}
+  </fieldset> : undefined
   switch (selected.level) {
     case 'land':
-      return <LandDetailPane id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} />
+      return <LandDetailPane key={selected.id} id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} actions={actions} onMoved={onMoved} onDeleted={onDeleted} />
     case 'region':
-      return <RegionDetailPane id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} />
+      return <RegionDetailPane key={selected.id} id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} actions={actions} onMoved={onMoved} onDeleted={onDeleted} />
     case 'gebiet':
-      return <GebietDetailPane id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} />
+      return <GebietDetailPane key={selected.id} id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} actions={actions} onMoved={onMoved} onDeleted={onDeleted} />
     case 'gruppe':
-      return <GruppeDetailPane id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} />
+      return <GruppeDetailPane key={selected.id} id={selected.id} mode={mode} onClose={onClose} onSelect={onSelect} actions={actions} onMoved={onMoved} onDeleted={onDeleted} />
     case 'gipfel':
       return (
         <GipfelDetailPanel
+          onDeleted={onDeleted}
+          key={selected.id}
+          onMoved={onMoved}
+          actions={actions}
           id={selected.id}
           mode={mode}
           onClose={onClose}
@@ -386,6 +454,10 @@ export function HierarchyDetailPane({
     case 'weg':
       return (
         <WegDetailPanel
+          onDeleted={onDeleted}
+          key={selected.id}
+          onMoved={onMoved}
+          actions={actions}
           id={selected.id}
           mode={mode}
           onClose={onClose}

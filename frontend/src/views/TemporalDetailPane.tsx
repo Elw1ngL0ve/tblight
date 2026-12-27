@@ -1,4 +1,8 @@
-import { useBegehungenDay, useBegehungenMonth, useBegehungenYear } from '../api/queries.ts'
+import { useBegehungenDay, useBegehungenMonth, useBegehungenYear, useOwner } from '../api/queries.ts'
+import { useState } from 'react'
+import { Button } from 'react-aria-components'
+import { AscentEditor } from './AscentEditor.tsx'
+import editStyles from '../components/EditControls.module.css'
 import type {
   BegehungenDayItem,
   BegehungenMonthDayItem,
@@ -8,6 +12,7 @@ import type {
 } from '../api/types.ts'
 import { RouteGrade } from '../components/Badges.tsx'
 import { DataTable } from '../components/DataTable.tsx'
+import { OrderedTable } from '../components/OrderedTable.tsx'
 import { DetailPanel, DetailSection, KeyValue } from '../components/DetailPanel.tsx'
 import { Empty, QueryView } from '../components/StateViews.tsx'
 import { YearHeatmap } from '../components/YearHeatmap.tsx'
@@ -205,10 +210,13 @@ function DayPane({
   const { t, locale } = useI18n()
   const query = useBegehungenDay(year, month, day, filters)
   const title = formatDayLabel(year, month, day, locale)
+  const [creating, setCreating] = useState(false)
+  const owner = useOwner()
+  const date = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
 
   return (
-    <DetailPanel isOpen mode="responsive" onClose={onClose} title={title} subtitle={query.data?.DATUM}>
-      <QueryView query={query}>
+    <DetailPanel isOpen mode="responsive" onClose={onClose} title={title} subtitle={date} actions={creating ? undefined : <Button type="button" className={editStyles.button} onPress={() => setCreating(true)}>{t('edit.addAscent')}</Button>}>
+      {creating ? <AscentEditor date={date} ownerId={owner.data?.owner?.ID} onCancel={() => setCreating(false)} onSaved={(record) => { setCreating(false); onOpenBegehung(record.ID) }} /> : <QueryView query={query}>
         {(data) => (
           <>
             <SummaryKeyValue summary={data.summary} includeDays={false} />
@@ -217,7 +225,9 @@ function DayPane({
 
             <DetailSection title={t('begehungen.dayAscents', { count: data.items.length })}>
               {data.items.length > 0 ? (
-                <DataTable<BegehungenDayItem>
+                <OrderedTable<BegehungenDayItem>
+                  position={(b) => ({ entity: 'begehungen', id: b.ID, datum: date })}
+                  textValue={(b) => orDash(b.WEG)}
                   label={t('begehungen.dayAscentsTable')}
                   rows={data.items}
                   rowKey={(b) => b.ID}
@@ -249,7 +259,7 @@ function DayPane({
             </DetailSection>
           </>
         )}
-      </QueryView>
+      </QueryView>}
     </DetailPanel>
   )
 }

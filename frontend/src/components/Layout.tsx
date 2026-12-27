@@ -4,6 +4,8 @@ import type { MessageKey } from '../i18n/de.ts'
 import { isLang, type Lang } from '../i18n/lang.ts'
 import { useI18n } from '../i18n/LocaleProvider.tsx'
 import styles from './Layout.module.css'
+import { EditorGuardProvider } from './EditorGuard.tsx'
+import { AscentSessionProvider } from './AscentSession.tsx'
 
 const TABS: readonly {
   to: '/wege' | '/begehungen' | '/personen' | '/statistik' | '/datenbank'
@@ -61,7 +63,7 @@ export function NavTabs() {
 export function Layout() {
   const { t } = useI18n()
   return (
-    <>
+    <AscentSessionProvider><EditorGuardProvider>
       <header className={styles.header}>
         <h1 className={styles.brand}>
           Tourenbuch light <span>{t('app.subtitle')}</span>
@@ -72,6 +74,6 @@ export function Layout() {
       <main className={styles.main}>
         <Outlet />
       </main>
-    </>
+    </EditorGuardProvider></AscentSessionProvider>
   )
 }

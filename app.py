@@ -23,6 +23,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.background import BackgroundTask
 
 from api_models import (
+    AnforderungLookup,
+    AusrichtungLookup,
     BackupFormat,
     BackupRestoreResult,
     BackupStatus,
@@ -35,22 +37,36 @@ from api_models import (
     BegehungenTreeResponse,
     BegehungenYearDetail,
     BegstilLookup,
+    CharakterLookup,
     DeleteResult,
+    EignungLookup,
     Gebiet,
     GebietDetail,
+    GesteinLookup,
     GipfelDetail,
     GipfelListItem,
     GipfeltypLookup,
     Grade,
+    GrdsprungLookup,
     GruppeDetail,
+    GruppeLookup,
+    InfoLookup,
+    LageLookup,
     Land,
     LandDetail,
+    NeigungLookup,
     OwnerResponse,
     PageResponse,
     Person,
     PersonDetail,
+    QualityLookup,
     Region,
     RegionDetail,
+    ReorderResult,
+    SicherungLookup,
+    SiLookup,
+    SkalaLookup,
+    StatusLookup,
     Stats,
     Tagesnotiz,
     WegDetail,
@@ -58,6 +74,8 @@ from api_models import (
     WegeTreeLevel,
     WegeTreeResponse,
     WegetypLookup,
+    WertungHeiniLookup,
+    WertungKkfLookup,
 )
 
 from backup_db import (
@@ -458,15 +476,17 @@ def _count_begehung_dependents(con: sqlite3.Connection, beg_id: int) -> dict[str
 
 
 def _count_weg_dependents(
-    con: sqlite3.Connection, weg_ids: list[int], existing: set[str]
+    con: sqlite3.Connection, weg_ids: list[int], existing: set[str],
+    *, selection_sql: Optional[str] = None, selection_params: Optional[list] = None,
 ) -> dict[str, int]:
-    if not weg_ids:
+    if not weg_ids and selection_sql is None:
         return {}
-    ph = _in_clause(weg_ids)
+    ph = _in_clause(weg_ids) if selection_sql is None else selection_sql
+    params = weg_ids if selection_sql is None else selection_params
     dependents: dict[str, int] = {}
 
     beg_count = con.execute(
-        f"SELECT COUNT(*) FROM BEGEHUNGEN WHERE WEG_ID IN ({ph})", weg_ids
+        f"SELECT COUNT(*) FROM BEGEHUNGEN WHERE WEG_ID IN ({ph})", params
     ).fetchone()[0]
     if beg_count > 0:
         dependents["BEGEHUNGEN"] = beg_count
@@ -474,7 +494,7 @@ def _count_weg_dependents(
     seil_count = con.execute(
         f"SELECT COUNT(*) FROM SEILSCHAFT WHERE BEGEHUNG_ID IN "
         f"(SELECT ID FROM BEGEHUNGEN WHERE WEG_ID IN ({ph}))",
-        weg_ids,
+        params,
     ).fetchone()[0]
     if seil_count > 0:
         dependents["SEILSCHAFT"] = seil_count
@@ -482,14 +502,14 @@ def _count_weg_dependents(
     for tbl in WEG_CHILD_TABLES:
         if tbl in existing:
             cnt = con.execute(
-                f'SELECT COUNT(*) FROM "{tbl}" WHERE WEG_ID IN ({ph})', weg_ids
+                f'SELECT COUNT(*) FROM "{tbl}" WHERE WEG_ID IN ({ph})', params
             ).fetchone()[0]
             if cnt > 0:
                 dependents[tbl] = cnt
 
     var_zu_count = con.execute(
         f"SELECT COUNT(*) FROM WEGE WHERE VAR_ZU IN ({ph}) AND ID NOT IN ({ph})",
-        weg_ids + weg_ids,
+        params + params,
     ).fetchone()[0]
     if var_zu_count > 0:
         dependents["WEGE_VAR_ZU"] = var_zu_count
@@ -498,32 +518,34 @@ def _count_weg_dependents(
 
 
 def _delete_wege_cascade(
-    con: sqlite3.Connection, weg_ids: list[int], existing: set[str]
+    con: sqlite3.Connection, weg_ids: list[int], existing: set[str],
+    *, selection_sql: Optional[str] = None, selection_params: Optional[list] = None,
 ) -> dict[str, int]:
-    if not weg_ids:
+    if not weg_ids and selection_sql is None:
         return {}
-    ph = _in_clause(weg_ids)
+    ph = _in_clause(weg_ids) if selection_sql is None else selection_sql
+    params = weg_ids if selection_sql is None else selection_params
     deleted: dict[str, int] = {}
 
     ext_var_cur = con.execute(
         f"UPDATE WEGE SET VAR_ZU = NULL WHERE VAR_ZU IN ({ph}) AND ID NOT IN ({ph})",
-        weg_ids + weg_ids,
+        params + params,
     )
     if ext_var_cur.rowcount > 0:
         deleted["WEGE_VAR_ZU_CLEARED"] = ext_var_cur.rowcount
     # Clear intra-set VAR_ZU links so ON DELETE RESTRICT is unaffected by row delete order
-    con.execute(f"UPDATE WEGE SET VAR_ZU = NULL WHERE VAR_ZU IN ({ph})", weg_ids)
+    con.execute(f"UPDATE WEGE SET VAR_ZU = NULL WHERE VAR_ZU IN ({ph})", params)
 
     seil_cur = con.execute(
         f"DELETE FROM SEILSCHAFT WHERE BEGEHUNG_ID IN "
         f"(SELECT ID FROM BEGEHUNGEN WHERE WEG_ID IN ({ph}))",
-        weg_ids,
+        params,
     )
     if seil_cur.rowcount > 0:
         deleted["SEILSCHAFT"] = seil_cur.rowcount
 
     beg_cur = con.execute(
-        f"DELETE FROM BEGEHUNGEN WHERE WEG_ID IN ({ph})", weg_ids
+        f"DELETE FROM BEGEHUNGEN WHERE WEG_ID IN ({ph})", params
     )
     if beg_cur.rowcount > 0:
         deleted["BEGEHUNGEN"] = beg_cur.rowcount
@@ -531,16 +553,184 @@ def _delete_wege_cascade(
     for tbl in WEG_CHILD_TABLES:
         if tbl in existing:
             cur = con.execute(
-                f'DELETE FROM "{tbl}" WHERE WEG_ID IN ({ph})', weg_ids
+                f'DELETE FROM "{tbl}" WHERE WEG_ID IN ({ph})', params
             )
             if cur.rowcount > 0:
                 deleted[tbl] = cur.rowcount
 
-    weg_cur = con.execute(f"DELETE FROM WEGE WHERE ID IN ({ph})", weg_ids)
+    weg_cur = con.execute(f"DELETE FROM WEGE WHERE ID IN ({ph})", params)
     if weg_cur.rowcount > 0:
         deleted["WEGE"] = weg_cur.rowcount
 
     return deleted
+
+
+def _hierarchy_subtree(table: str, record_id: int) -> dict[str, tuple[str, list]]:
+    """Fixed domain relationships; selections remain bounded by root parameters."""
+    selections = {table: (f'SELECT ID FROM "{table}" WHERE ID = ?', [record_id])}
+    for parent, child, foreign_key in (
+        ("LAND", "REGIONEN", "LAND_ID"),
+        ("REGIONEN", "GEBIETE", "REGION_ID"),
+        ("GEBIETE", "GIPFELGRUPPEN", "GEBIET_ID"),
+    ):
+        if parent in selections:
+            query, params = selections[parent]
+            selections[child] = (f'SELECT ID FROM "{child}" WHERE "{foreign_key}" IN ({query})', params)
+    if "GEBIETE" in selections:
+        area_query, area_params = selections["GEBIETE"]
+        group_query, group_params = selections["GIPFELGRUPPEN"]
+        selections["GIPFEL"] = (f'SELECT ID FROM GIPFEL WHERE GEBIET_ID IN ({area_query}) OR GRUPPE_ID IN ({group_query})', area_params + group_params)
+    elif "GIPFELGRUPPEN" in selections:
+        query, params = selections["GIPFELGRUPPEN"]
+        selections["GIPFEL"] = (f'SELECT ID FROM GIPFEL WHERE GRUPPE_ID IN ({query})', params)
+    query, params = selections["GIPFEL"]
+    selections["WEGE"] = (f'SELECT ID FROM WEGE WHERE GIPFEL_ID IN ({query})', params)
+    return selections
+
+
+def _subtree_dependents(selections: dict[str, tuple[str, list]]) -> dict[str, tuple[str, list]]:
+    result = dict(selections)
+    query, params = result["WEGE"]
+    result["BEGEHUNGEN"] = (f'SELECT ID FROM BEGEHUNGEN WHERE WEG_ID IN ({query})', params)
+    query, params = result["BEGEHUNGEN"]
+    result["SEILSCHAFT"] = (f'SELECT ID FROM SEILSCHAFT WHERE BEGEHUNG_ID IN ({query})', params)
+    return result
+
+
+def _polymorphic_subtree_clause(con, selections: dict[str, tuple[str, list]]) -> tuple[str, list]:
+    """Resolve the stored target-type IDs by their explicit TB6 entity meanings."""
+    meanings = {"Land": "LAND", "Region": "REGIONEN", "Gebiet": "GEBIETE", "Gruppe": "GIPFELGRUPPEN",
+                "Gipfel": "GIPFEL", "Weg": "WEGE", "Begehung": "BEGEHUNGEN", "Seilschaft": "SEILSCHAFT"}
+    if not {"ID", "TYP"} <= _table_columns(con, "ZIELTYPEN"):
+        raise HTTPException(status_code=503, detail="ZIELTYPEN is required to safely delete target-linked tags/source keys")
+    conditions, params = [], []
+    for target in rows(con, 'SELECT ID, TYP FROM ZIELTYPEN'):
+        table = meanings.get(target["TYP"])
+        if table in selections:
+            query, root_params = selections[table]
+            conditions.append(f'(ZIEL_TYP = ? AND ZIEL_ID IN ({query}))')
+            params.extend([target["ID"], *root_params])
+    return " OR ".join(conditions) or "0", params
+
+
+def _quoted_name(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _unsupported_subtree_dependencies(con, selections: dict[str, tuple[str, list]]) -> dict[str, int]:
+    supported = {
+        ("REGIONEN", "LAND_ID", "LAND"), ("GEBIETE", "REGION_ID", "REGIONEN"),
+        ("GIPFELGRUPPEN", "GEBIET_ID", "GEBIETE"), ("GIPFEL", "GEBIET_ID", "GEBIETE"),
+        ("GIPFEL", "GRUPPE_ID", "GIPFELGRUPPEN"), ("WEGE", "GIPFEL_ID", "GIPFEL"),
+        ("WEGE", "VAR_ZU", "WEGE"), ("BEGEHUNGEN", "WEG_ID", "WEGE"),
+        ("SEILSCHAFT", "BEGEHUNG_ID", "BEGEHUNGEN"),
+        *((child, "WEG_ID", "WEGE") for child in WEG_CHILD_TABLES),
+    }
+    blocked = {}
+    for child in _existing_tables(con):
+        conditions, params = [], []
+        for fk in con.execute(f'PRAGMA foreign_key_list({_quoted_name(child)})'):
+            parent = fk[2].upper()
+            if parent not in selections or (child.upper(), fk[3].upper(), parent) in supported:
+                continue
+            query, root_params = selections[parent]
+            conditions.append(f'{_quoted_name(fk[3])} IN (SELECT {_quoted_name(fk[4] or "ID")} FROM {_quoted_name(parent)} WHERE ID IN ({query}))')
+            params.extend(root_params)
+        if conditions:
+            count = con.execute(f'SELECT COUNT(*) FROM {_quoted_name(child)} WHERE ' + ' OR '.join(conditions), params).fetchone()[0]
+            if count:
+                blocked[child] = count
+    return blocked
+
+
+def _delete_upper_hierarchy(table: str, record_id: int, force: bool):
+    relationships = {
+        "LAND": (), "REGIONEN": (("LAND_ID", "LAND", "ID"),),
+        "GEBIETE": (("REGION_ID", "REGIONEN", "ID"),),
+        "GIPFELGRUPPEN": (("GEBIET_ID", "GEBIETE", "ID"),),
+        "GIPFEL": (("GEBIET_ID", "GEBIETE", "ID"), ("GRUPPE_ID", "GIPFELGRUPPEN", "ID")),
+        "WEGE": (("GIPFEL_ID", "GIPFEL", "ID"),),
+    }
+    try:
+        with write_db() as con:
+            _ensure_table_writable(con, table, ("ID",), relationships[table])
+            if not con.execute(f'SELECT 1 FROM "{table}" WHERE ID = ?', (record_id,)).fetchone():
+                raise HTTPException(status_code=404, detail=f"{table} {record_id} not found")
+            selections = _hierarchy_subtree(table, record_id)
+            counts = {}
+            for child, (query, params) in selections.items():
+                _ensure_table_writable(con, child, tuple(fk[0] for fk in relationships[child]), relationships[child])
+                count = con.execute(f'SELECT COUNT(*) FROM ({query})', params).fetchone()[0]
+                if child != table and count:
+                    counts[child] = count
+            existing = _existing_tables(con)
+            route_sql, route_params = selections["WEGE"]
+            counts.update(_count_weg_dependents(con, [], existing, selection_sql=route_sql, selection_params=route_params))
+            for child, key, lookup, _ in ROUTE_ATTRIBUTES.values():
+                if counts.get(child):
+                    _ensure_table_writable(con, child, ("WEG_ID", key), (("WEG_ID", "WEGE", "ID"), (key, lookup, "ID")))
+            if counts.get("MSL"):
+                _ensure_table_writable(con, "MSL", ("WEG_ID",), (("WEG_ID", "WEGE", "ID"),))
+            dependent_selections = _subtree_dependents(selections)
+            blocked = _unsupported_subtree_dependencies(con, dependent_selections)
+            if blocked:
+                raise HTTPException(status_code=409, detail={
+                    "message": "Unsupported foreign-key dependents prevent safe deletion, even with force=true.",
+                    "dependents": blocked, "blocked": True,
+                })
+            polymorphic = None
+            if {"VTAG", "FKEY"} & existing:
+                polymorphic = _polymorphic_subtree_clause(con, dependent_selections)
+                clause, params = polymorphic
+                for child in ("VTAG", "FKEY"):
+                    if child in existing:
+                        _ensure_table_writable(con, child, ("ZIEL_TYP", "ZIEL_ID"))
+                        count = con.execute(f'SELECT COUNT(*) FROM "{child}" WHERE {clause}', params).fetchone()[0]
+                        if count:
+                            counts[child] = count
+            if counts and not force:
+                raise HTTPException(status_code=409, detail={
+                    "message": f"{table} {record_id} has dependent records; confirm with force=true to delete its subtree.",
+                    "dependents": counts,
+                })
+            deleted = {}
+            if polymorphic:
+                clause, params = polymorphic
+                for child in ("VTAG", "FKEY"):
+                    if child in existing:
+                        cursor = con.execute(f'DELETE FROM "{child}" WHERE {clause}', params)
+                        if cursor.rowcount:
+                            deleted[child] = cursor.rowcount
+            deleted.update(_delete_wege_cascade(con, [], existing, selection_sql=route_sql, selection_params=route_params))
+            for child in ("GIPFEL", "GIPFELGRUPPEN", "GEBIETE", "REGIONEN", "LAND"):
+                if child in selections:
+                    query, params = selections[child]
+                    cursor = con.execute(f'DELETE FROM "{child}" WHERE ID IN ({query})', params)
+                    if cursor.rowcount:
+                        deleted[child] = cursor.rowcount
+            return {"deleted": deleted}
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"Cannot delete subtree due to a foreign key constraint: {exc}") from exc
+
+
+@app.delete("/api/laender/{land_id}", response_model=DeleteResult)
+def delete_land(land_id: int, force: bool = Query(False)):
+    return _delete_upper_hierarchy("LAND", land_id, force)
+
+
+@app.delete("/api/regionen/{region_id}", response_model=DeleteResult)
+def delete_region(region_id: int, force: bool = Query(False)):
+    return _delete_upper_hierarchy("REGIONEN", region_id, force)
+
+
+@app.delete("/api/gebiete/{gebiet_id}", response_model=DeleteResult)
+def delete_gebiet(gebiet_id: int, force: bool = Query(False)):
+    return _delete_upper_hierarchy("GEBIETE", gebiet_id, force)
+
+
+@app.delete("/api/gipfelgruppen/{gruppe_id}", response_model=DeleteResult)
+def delete_gruppe(gruppe_id: int, force: bool = Query(False)):
+    return _delete_upper_hierarchy("GIPFELGRUPPEN", gruppe_id, force)
 
 
 def _check_grades_exist(con: sqlite3.Connection, grades: dict[str, Optional[int]]) -> None:
@@ -566,6 +756,13 @@ class GipfelPayload(BaseModel):
     QG: Optional[int] = None
     NOTIZ: Optional[str] = None
     PRIVAT: Optional[str] = None
+    GRUPPE_ID: Optional[int] = None
+    KINDF: Optional[int] = None
+    B: Literal["F", "T"] = "F"
+    X: Literal["F", "T"] = "F"
+    STATUS: Optional[int] = None
+    SPERRDATAB: Optional[int] = Field(default=None, ge=0, le=365)
+    SPERRDATBIS: Optional[int] = Field(default=None, ge=0, le=365)
 
     @field_validator("GIPFEL")
     @classmethod
@@ -593,6 +790,35 @@ class WegPayload(BaseModel):
     TIPP: Optional[str] = None
     BESCHREIBUNG: Optional[str] = None
     PRIVAT: Optional[str] = None
+    GRDSP: Optional[int] = None
+    GRDO: Optional[str] = None
+    SI: Optional[int] = None
+    AUSRICHTUNG: Optional[int] = None
+    B: Literal["F", "T"] = "F"
+    X: Literal["F", "T"] = "F"
+    STATUS: Optional[int] = None
+    NR: Optional[int] = None
+    EB_TEXT: Optional[str] = None
+    EBEG: Optional[int] = None
+    A_HEINI: Literal["F", "T"] = "F"
+    W_HEINI: Optional[int] = None
+    GRDX_HEINI: Optional[int] = None
+    GRDXOU_HEINI: Optional[int] = None
+    GRDXRP_HEINI: Optional[int] = None
+    GRDSP_HEINI: Optional[int] = None
+    A_KKF: Literal["F", "T"] = "F"
+    W_KKF: Optional[int] = None
+    GRDX_KKF: Optional[int] = None
+    GRDXOU_KKF: Optional[int] = None
+    GRDXRP_KKF: Optional[int] = None
+    GRDSP_KKF: Optional[int] = None
+    anforderung: Optional[list[int]] = None
+    charakter: Optional[list[int]] = None
+    eignung: Optional[list[int]] = None
+    info: Optional[list[int]] = None
+    lage: Optional[list[int]] = None
+    neigung: Optional[list[int]] = None
+    sicherung: Optional[list[int]] = None
 
     @field_validator("WEG")
     @classmethod
@@ -628,6 +854,8 @@ class BegehungPayload(BaseModel):
     DATUM: str
     NOTIZ: Optional[str] = None
     seilschaft: list[SeilschaftEntry] = Field(default_factory=list)
+    GEZ: Optional[int] = Field(default=None, ge=0, le=99)
+    POSNR: Optional[int] = None
 
     @field_validator("DATUM")
     @classmethod
@@ -751,6 +979,269 @@ class PersonPayload(BaseModel):
         return self
 
 
+class HierarchyPayload(BaseModel):
+    @field_validator("LAND", "NKZ", "REGION", "GEBIET", "GRUPPE", check_fields=False)
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        return _validate_non_empty(value)
+
+    @field_validator("NAME2", "NOTIZ", check_fields=False)
+    @classmethod
+    def clean_text(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_optional_text(value)
+
+
+class LandPayload(HierarchyPayload):
+    LAND: str
+    NKZ: str
+    TYPISCH: Literal["F", "T"] = "F"
+
+
+class RegionPayload(HierarchyPayload):
+    REGION: str
+    LAND_ID: Optional[int] = None
+    NAME2: Optional[str] = None
+    B: Literal["F", "T"] = "F"
+    NOTIZ: Optional[str] = None
+
+
+class GebietPayload(HierarchyPayload):
+    GEBIET: str
+    REGION_ID: int
+    NAME2: Optional[str] = None
+    GESTEIN: Optional[int] = None
+    SKALA: Optional[int] = None
+    Q: Optional[int] = None
+    B: Literal["F", "T"] = "F"
+    NOTIZ: Optional[str] = None
+
+
+class GruppePayload(HierarchyPayload):
+    GRUPPE: str
+    GEBIET_ID: int
+    QGR: Optional[int] = None
+    KINDFGR: Optional[int] = None
+    B: Literal["F", "T"] = "F"
+    NOTIZ: Optional[str] = None
+
+
+class ReorderPayload(BaseModel):
+    id: int = Field(gt=0)
+    anchor_id: int = Field(gt=0)
+    placement: Literal["before", "after"]
+
+
+class RegionReorderPayload(ReorderPayload):
+    parent_id: Optional[int]
+
+
+class ParentReorderPayload(ReorderPayload):
+    parent_id: int = Field(gt=0)
+
+
+class GipfelReorderPayload(ParentReorderPayload):
+    gruppe_id: Optional[int] = None
+
+
+class DayReorderPayload(ReorderPayload):
+    datum: str
+
+    @field_validator("datum")
+    @classmethod
+    def check_date(cls, value: str) -> str:
+        return _validate_iso_date(value)
+
+
+def _check_reference(con, table: str, value: Optional[int], field: str) -> None:
+    if value is None:
+        return
+    if not _has_column(con, table, "ID"):
+        raise HTTPException(status_code=503, detail=f"Required lookup/parent table {table} is unavailable")
+    if not con.execute(f'SELECT 1 FROM "{table}" WHERE ID = ?', (value,)).fetchone():
+        raise HTTPException(status_code=422, detail=f"Invalid {field}: {value} does not exist in {table}")
+
+
+def _persist_record(con, table: str, data: dict, record_id: Optional[int] = None) -> int:
+    """Persist explicit model fields only; omitted update fields stay untouched."""
+    if record_id is None:
+        columns = ", ".join(f'"{key}"' for key in data)
+        placeholders = ", ".join("?" for _ in data)
+        return con.execute(f'INSERT INTO "{table}" ({columns}) VALUES ({placeholders})', tuple(data.values())).lastrowid
+    if not con.execute(f'SELECT 1 FROM "{table}" WHERE ID = ?', (record_id,)).fetchone():
+        raise HTTPException(status_code=404, detail=f"{table} {record_id} not found")
+    if data:
+        assignments = ", ".join(f'"{key}" = ?' for key in data)
+        con.execute(f'UPDATE "{table}" SET {assignments} WHERE ID = ?', (*data.values(), record_id))
+    return record_id
+
+
+POSITION_SCOPES = {
+    "REGIONEN": ("LAND_ID",),
+    "GEBIETE": ("REGION_ID",),
+    "GIPFEL": ("GEBIET_ID", "GRUPPE_ID"),
+    "WEGE": ("GIPFEL_ID",),
+    "BEGEHUNGEN": ("DATUM",),
+    "SEILSCHAFT": ("BEGEHUNG_ID",),
+}
+
+
+def _position_scope(table: str, record: dict) -> dict:
+    return {field: record.get(field) for field in POSITION_SCOPES[table]}
+
+
+def _position_order_sql(con, table: str, alias: str, fallback: str) -> str:
+    if _has_column(con, table, "POSNR"):
+        return f"{alias}.POSNR IS NULL, {alias}.POSNR, {alias}.ID"
+    return f"{fallback}, {alias}.ID"
+
+
+def _route_hierarchy_order_sql(con) -> str:
+    return ", ".join((
+        "l.LAND, l.ID",
+        _position_order_sql(con, "REGIONEN", "r", "r.REGION"),
+        _position_order_sql(con, "GEBIETE", "ge", "ge.GEBIET"),
+        "gp.GRUPPE_ID IS NULL, gg.GRUPPE, gg.ID",
+        _position_order_sql(con, "GIPFEL", "gp", "gp.GIPFEL"),
+        _position_order_sql(con, "WEGE", "w", "w.GRDX, w.WEG"),
+    ))
+
+
+def _scope_positions(con, table: str, scope: dict, exclude_id: Optional[int] = None) -> list[dict]:
+    where = " AND ".join(f'"{field}" IS ?' for field in POSITION_SCOPES[table])
+    params = [scope[field] for field in POSITION_SCOPES[table]]
+    if exclude_id is not None:
+        where += " AND ID != ?"
+        params.append(exclude_id)
+    return rows(con, f'SELECT ID, POSNR FROM "{table}" WHERE {where} ORDER BY POSNR IS NULL, POSNR, ID', params)
+
+
+def _store_positions(con, table: str, ids: list[int]) -> None:
+    if not con.in_transaction:
+        raise RuntimeError("Position updates require a write transaction")
+    con.executemany(f'UPDATE "{table}" SET POSNR = ? WHERE ID = ?',
+                    [(position, record_id) for position, record_id in enumerate(ids, 1)])
+
+
+def _append_position(con, table: str, scope: dict, exclude_id: Optional[int] = None) -> int:
+    if not con.in_transaction:
+        raise RuntimeError("Position allocation requires a write transaction")
+    siblings = _scope_positions(con, table, scope, exclude_id)
+    if not siblings:
+        return 1
+    maximum = max((r["POSNR"] for r in siblings if r["POSNR"] is not None), default=0)
+    if any(r["POSNR"] is None for r in siblings) or maximum >= 2**63 - 1:
+        _store_positions(con, table, [r["ID"] for r in siblings])
+        return len(siblings) + 1
+    return max(0, maximum) + 1
+
+
+def _place_record(con, table: str, data: dict, existing: Optional[dict] = None) -> None:
+    if table not in POSITION_SCOPES or not _has_column(con, table, "POSNR"):
+        return
+    destination = _position_scope(table, {**(existing or {}), **data})
+    if existing is None or destination != _position_scope(table, existing):
+        data["POSNR"] = _append_position(con, table, destination, (existing or {}).get("ID"))
+    elif "POSNR" in data and data["POSNR"] != existing.get("POSNR"):
+        raise HTTPException(status_code=422, detail="Use the reorder endpoint to change stored position")
+
+
+def _reorder_records(table: str, entity: str, payload: ReorderPayload, scope: dict):
+    fks = {
+        "REGIONEN": (("LAND_ID", "LAND", "ID"),),
+        "GEBIETE": (("REGION_ID", "REGIONEN", "ID"),),
+        "GIPFEL": (("GEBIET_ID", "GEBIETE", "ID"), ("GRUPPE_ID", "GIPFELGRUPPEN", "ID")),
+        "WEGE": (("GIPFEL_ID", "GIPFEL", "ID"),),
+        "BEGEHUNGEN": (("WEG_ID", "WEGE", "ID"),),
+        "SEILSCHAFT": (("BEGEHUNG_ID", "BEGEHUNGEN", "ID"),),
+    }[table]
+    try:
+        with write_db() as con:
+            _ensure_table_writable(con, table, ("POSNR", *POSITION_SCOPES[table]), fks)
+            if payload.id == payload.anchor_id:
+                raise HTTPException(status_code=422, detail="A record cannot be its own reorder anchor")
+            existing = {r[0] for r in con.execute(f'SELECT ID FROM "{table}" WHERE ID IN (?, ?)', (payload.id, payload.anchor_id))}
+            if existing != {payload.id, payload.anchor_id}:
+                raise HTTPException(status_code=404, detail="Moved record or anchor no longer exists")
+            ids = [r["ID"] for r in _scope_positions(con, table, scope)]
+            if payload.id not in ids or payload.anchor_id not in ids:
+                raise HTTPException(status_code=422, detail="Moved record and anchor must belong to the requested scope")
+            ids.remove(payload.id)
+            index = ids.index(payload.anchor_id) + (1 if payload.placement == "after" else 0)
+            ids.insert(index, payload.id)
+            _store_positions(con, table, ids)
+            return {"entity": entity, "ordered_ids": ids, "parent_id": scope.get(POSITION_SCOPES[table][0]) if table != "BEGEHUNGEN" else None,
+                    "gruppe_id": scope.get("GRUPPE_ID"), "datum": scope.get("DATUM")}
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
+
+
+@app.post("/api/regionen/reorder", response_model=ReorderResult)
+def reorder_regionen(payload: RegionReorderPayload):
+    return _reorder_records("REGIONEN", "regionen", payload, {"LAND_ID": payload.parent_id})
+
+
+@app.post("/api/gebiete/reorder", response_model=ReorderResult)
+def reorder_gebiete(payload: ParentReorderPayload):
+    return _reorder_records("GEBIETE", "gebiete", payload, {"REGION_ID": payload.parent_id})
+
+
+@app.post("/api/gipfel/reorder", response_model=ReorderResult)
+def reorder_gipfel(payload: GipfelReorderPayload):
+    return _reorder_records("GIPFEL", "gipfel", payload, {"GEBIET_ID": payload.parent_id, "GRUPPE_ID": payload.gruppe_id})
+
+
+@app.post("/api/wege/reorder", response_model=ReorderResult)
+def reorder_wege(payload: ParentReorderPayload):
+    return _reorder_records("WEGE", "wege", payload, {"GIPFEL_ID": payload.parent_id})
+
+
+@app.post("/api/begehungen/reorder", response_model=ReorderResult)
+def reorder_begehungen(payload: DayReorderPayload):
+    return _reorder_records("BEGEHUNGEN", "begehungen", payload, {"DATUM": payload.datum})
+
+
+@app.post("/api/seilschaft/reorder", response_model=ReorderResult)
+def reorder_seilschaft(payload: ParentReorderPayload):
+    return _reorder_records("SEILSCHAFT", "seilschaft", payload, {"BEGEHUNG_ID": payload.parent_id})
+
+
+def _save_upper_record(table: str, payload: HierarchyPayload, record_id: Optional[int] = None) -> int:
+    foreign_keys = {
+        "LAND": (),
+        "REGIONEN": (("LAND_ID", "LAND", "ID"),),
+        "GEBIETE": (("REGION_ID", "REGIONEN", "ID"), ("GESTEIN", "GESTEINE", "ID")),
+        "GIPFELGRUPPEN": (("GEBIET_ID", "GEBIETE", "ID"),),
+    }[table]
+    try:
+        with write_db() as con:
+            _ensure_table_writable(con, table, tuple(type(payload).model_fields), foreign_keys)
+            data = payload.model_dump(exclude_unset=record_id is not None)
+            existing = one(con, f'SELECT * FROM "{table}" WHERE ID = ?', (record_id,)) if record_id is not None else None
+            if record_id is not None and existing is None:
+                raise HTTPException(status_code=404, detail=f"{table} {record_id} not found")
+            for field, lookup in {
+                "LAND_ID": "LAND", "REGION_ID": "REGIONEN", "GEBIET_ID": "GEBIETE",
+                "GESTEIN": "GESTEINE", "SKALA": "SKALEN", "Q": "Q", "QGR": "Q", "KINDFGR": "Q",
+            }.items():
+                if field in data:
+                    _check_reference(con, lookup, data[field], field)
+            _place_record(con, table, data, existing)
+            saved_id = _persist_record(con, table, data, record_id)
+            if table == "GIPFELGRUPPEN" and existing and data.get("GEBIET_ID", existing["GEBIET_ID"]) != existing["GEBIET_ID"]:
+                _ensure_table_writable(con, "GIPFEL", ("GEBIET_ID", "GRUPPE_ID"), (
+                    ("GEBIET_ID", "GEBIETE", "ID"), ("GRUPPE_ID", "GIPFELGRUPPEN", "ID"),
+                ))
+                order = "POSNR IS NULL, POSNR, ID" if _has_column(con, "GIPFEL", "POSNR") else "ID"
+                members = rows(con, f'SELECT * FROM GIPFEL WHERE GRUPPE_ID = ? ORDER BY {order}', (saved_id,))
+                for member in members:
+                    moved = {"GEBIET_ID": data["GEBIET_ID"]}
+                    _place_record(con, "GIPFEL", moved, member)
+                    _persist_record(con, "GIPFEL", moved, member["ID"])
+            return saved_id
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
+
+
 def _ensure_personen_writable(con: sqlite3.Connection) -> None:
     if not _has_table(con, "PERSONEN"):
         raise HTTPException(
@@ -767,6 +1258,28 @@ def _ensure_personen_writable(con: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_table_writable(
+    con: sqlite3.Connection,
+    table: str,
+    columns: tuple[str, ...],
+    foreign_keys: tuple[tuple[str, str, str], ...] = (),
+) -> None:
+    """Validate affected static schema names without altering the shared core guard."""
+    info = con.execute(f'PRAGMA table_info("{table}")').fetchall()
+    present = {r[1] for r in info}
+    has_id_pk = any(r[1] == "ID" and r[5] > 0 for r in info)
+    actual_fks = {
+        (r[3], r[2], r[4])
+        for r in con.execute(f'PRAGMA foreign_key_list("{table}")').fetchall()
+    }
+    if not has_id_pk or not set(columns) <= present or not set(foreign_keys) <= actual_fks:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Database lacks required {table} columns or PK/FK constraints. "
+                   "Use a canonical database initialized with 'py init_db.py'.",
+        )
+
+
 # ── Lookups ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/owner", response_model=OwnerResponse)
@@ -779,17 +1292,17 @@ def get_owner():
 def get_laender():
     with db() as con:
         return rows(con, """
-            SELECT DISTINCT l.ID, l.LAND, l.NKZ
+            SELECT l.ID, l.LAND, l.NKZ
             FROM LAND l
-            JOIN REGIONEN r ON r.LAND_ID = l.ID
-            ORDER BY l.LAND
+            ORDER BY l.LAND, l.ID
         """)
 
 
 @app.get("/api/laender/{land_id}", response_model=LandDetail)
 def get_land_detail(land_id: int):
     with db() as con:
-        land = one(con, "SELECT ID, LAND, NKZ FROM LAND WHERE ID = ?", (land_id,))
+        optional = _optional_columns_sql(con, "LAND", "l", ("TYPISCH",))
+        land = one(con, f"SELECT l.ID, l.LAND, l.NKZ, {optional} FROM LAND l WHERE l.ID = ?", (land_id,))
         if not land:
             return JSONResponse({})
         owner_id = _owner_id(con)
@@ -831,7 +1344,7 @@ def get_land_detail(land_id: int):
             """,
             own_params + [land_id],
         ).fetchone()[0]
-        land["regionen"] = rows(con, """
+        land["regionen"] = rows(con, f"""
             SELECT r.ID, r.REGION, r.NAME2,
                    (SELECT COUNT(*) FROM GEBIETE g WHERE g.REGION_ID = r.ID) as N_GEBIETE,
                    (SELECT COUNT(*) FROM WEGE w
@@ -840,7 +1353,7 @@ def get_land_detail(land_id: int):
                     WHERE g.REGION_ID = r.ID) as N_WEGE
             FROM REGIONEN r
             WHERE r.LAND_ID = ?
-            ORDER BY r.REGION
+            ORDER BY {_position_order_sql(con, "REGIONEN", "r", "r.REGION")}
         """, (land_id,))
         return land
 
@@ -853,14 +1366,54 @@ def get_regionen(land_id: Optional[int] = None):
             FROM REGIONEN r LEFT JOIN LAND l ON l.ID = r.LAND_ID
         """
         if land_id:
-            return rows(con, sql + " WHERE r.LAND_ID = ? ORDER BY r.REGION", (land_id,))
-        return rows(con, sql + " ORDER BY r.REGION")
+            return rows(con, sql + f' WHERE r.LAND_ID = ? ORDER BY {_position_order_sql(con, "REGIONEN", "r", "r.REGION")}', (land_id,))
+        return rows(con, sql + f' ORDER BY l.LAND, l.ID, {_position_order_sql(con, "REGIONEN", "r", "r.REGION")}')
+
+
+@app.post("/api/laender", status_code=201, response_model=LandDetail)
+def create_land(payload: LandPayload):
+    return get_land_detail(_save_upper_record("LAND", payload))
+
+
+@app.put("/api/laender/{land_id}", response_model=LandDetail)
+def update_land(land_id: int, payload: LandPayload):
+    return get_land_detail(_save_upper_record("LAND", payload, land_id))
+
+
+@app.post("/api/regionen", status_code=201, response_model=RegionDetail)
+def create_region(payload: RegionPayload):
+    return get_region_detail(_save_upper_record("REGIONEN", payload))
+
+
+@app.put("/api/regionen/{region_id}", response_model=RegionDetail)
+def update_region(region_id: int, payload: RegionPayload):
+    return get_region_detail(_save_upper_record("REGIONEN", payload, region_id))
+
+
+@app.post("/api/gebiete", status_code=201, response_model=GebietDetail)
+def create_gebiet(payload: GebietPayload):
+    return get_gebiet_detail(_save_upper_record("GEBIETE", payload))
+
+
+@app.put("/api/gebiete/{gebiet_id}", response_model=GebietDetail)
+def update_gebiet(gebiet_id: int, payload: GebietPayload):
+    return get_gebiet_detail(_save_upper_record("GEBIETE", payload, gebiet_id))
+
+
+@app.post("/api/gipfelgruppen", status_code=201, response_model=GruppeDetail)
+def create_gruppe(payload: GruppePayload):
+    return get_gipfelgruppe_detail(_save_upper_record("GIPFELGRUPPEN", payload))
+
+
+@app.put("/api/gipfelgruppen/{gruppe_id}", response_model=GruppeDetail)
+def update_gruppe(gruppe_id: int, payload: GruppePayload):
+    return get_gipfelgruppe_detail(_save_upper_record("GIPFELGRUPPEN", payload, gruppe_id))
 
 
 @app.get("/api/regionen/{region_id}", response_model=RegionDetail)
 def get_region_detail(region_id: int):
     with db() as con:
-        optional = _optional_columns_sql(con, "REGIONEN", "r", ("B",))
+        optional = _optional_columns_sql(con, "REGIONEN", "r", ("B", "POSNR"))
         region = one(con, f"""
             SELECT r.ID, r.REGION, r.NAME2, r.NOTIZ, r.LAND_ID, l.LAND, {optional}
             FROM REGIONEN r
@@ -897,7 +1450,7 @@ def get_region_detail(region_id: int):
             """,
             own_params + [region_id],
         ).fetchone()[0]
-        region["gebiete"] = rows(con, """
+        region["gebiete"] = rows(con, f"""
             SELECT g.ID, g.GEBIET, g.NAME2,
                    (SELECT COUNT(*) FROM GIPFEL gp WHERE gp.GEBIET_ID = g.ID) as N_GIPFEL,
                    (SELECT COUNT(*) FROM WEGE w
@@ -905,7 +1458,7 @@ def get_region_detail(region_id: int):
                     WHERE gp.GEBIET_ID = g.ID) as N_WEGE
             FROM GEBIETE g
             WHERE g.REGION_ID = ?
-            ORDER BY g.GEBIET
+            ORDER BY {_position_order_sql(con, "GEBIETE", "g", "g.GEBIET")}
         """, (region_id,))
         return region
 
@@ -933,13 +1486,13 @@ def get_gebiete(region_id: Optional[int] = None, land_id: Optional[int] = None):
             conditions.append("r.LAND_ID = ?")
             params.append(land_id)
         where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
-        return rows(con, sql + where + " ORDER BY g.GEBIET", params)
+        return rows(con, sql + where + f' ORDER BY g.REGION_ID, {_position_order_sql(con, "GEBIETE", "g", "g.GEBIET")}', params)
 
 
 @app.get("/api/gebiete/{gebiet_id}", response_model=GebietDetail)
 def get_gebiet_detail(gebiet_id: int):
     with db() as con:
-        optional = _optional_columns_sql(con, "GEBIETE", "g", ("Q", "B"))
+        optional = _optional_columns_sql(con, "GEBIETE", "g", ("Q", "B", "X", "POSNR"))
         gebiet = one(con, f"""
             SELECT g.ID, g.GEBIET, g.NAME2, g.NOTIZ, g.REGION_ID,
                     r.REGION, r.LAND_ID, l.LAND,
@@ -983,7 +1536,7 @@ def get_gebiet_detail(gebiet_id: int):
                     WHERE gp.GRUPPE_ID = gg.ID) as N_WEGE
             FROM GIPFELGRUPPEN gg
             WHERE gg.GEBIET_ID = ?
-            ORDER BY gg.GRUPPE
+            ORDER BY gg.GRUPPE, gg.ID
         """, (gebiet_id,))
         gebiet["gipfel"] = rows(con, f"""
             SELECT gp.ID, gp.GIPFEL, gp.NAME2, gt.TYP as GIPFELTYP,
@@ -994,9 +1547,19 @@ def get_gebiet_detail(gebiet_id: int):
             FROM GIPFEL gp
             LEFT JOIN GIPFELTYPEN gt ON gt.ID = gp.TYP
             WHERE gp.GEBIET_ID = ? AND gp.GRUPPE_ID IS NULL
-            ORDER BY gp.GIPFEL
+            ORDER BY {_position_order_sql(con, "GIPFEL", "gp", "gp.GIPFEL")}
         """, own_params + [gebiet_id])
         return gebiet
+
+
+@app.get("/api/gipfelgruppen", response_model=list[GruppeLookup])
+def get_gipfelgruppen(gebiet_id: Optional[int] = None):
+    with db() as con:
+        if not _has_table(con, "GIPFELGRUPPEN"):
+            return []
+        where = " WHERE GEBIET_ID = ?" if gebiet_id is not None else ""
+        params = (gebiet_id,) if gebiet_id is not None else ()
+        return rows(con, "SELECT ID, GRUPPE, GEBIET_ID FROM GIPFELGRUPPEN" + where + " ORDER BY GRUPPE, ID", params)
 
 
 @app.get("/api/gipfelgruppen/{gruppe_id}", response_model=GruppeDetail)
@@ -1042,7 +1605,7 @@ def get_gipfelgruppe_detail(gruppe_id: int):
             FROM GIPFEL gp
             LEFT JOIN GIPFELTYPEN gt ON gt.ID = gp.TYP
             WHERE gp.GRUPPE_ID = ?
-            ORDER BY gp.GIPFEL
+            ORDER BY {_position_order_sql(con, "GIPFEL", "gp", "gp.GIPFEL")}
         """, own_params + [gruppe_id])
         return gruppe
 
@@ -1051,6 +1614,95 @@ def get_gipfelgruppe_detail(gruppe_id: int):
 def get_grade_lookup():
     with db() as con:
         return rows(con, "SELECT GRDX, GRD, GRDR FROM GRADE ORDER BY GRDX")
+
+
+def _edit_lookup(table: str, columns: tuple[str, ...]):
+    """Only called with static table/column names; never returns binary symbols."""
+    with db() as con:
+        if not _has_column(con, table, "ID"):
+            return []
+        projection = _optional_columns_sql(con, table, "l", columns)
+        return rows(con, f'SELECT l.ID, {projection} FROM "{table}" l ORDER BY l.ID')
+
+
+@app.get("/api/gesteine", response_model=list[GesteinLookup])
+def get_gesteine():
+    return _edit_lookup("GESTEINE", ("GESTEIN",))
+
+
+@app.get("/api/skalen", response_model=list[SkalaLookup])
+def get_skalen():
+    return _edit_lookup("SKALEN", ("SKALA", "AKZ"))
+
+
+@app.get("/api/q", response_model=list[QualityLookup])
+def get_quality():
+    return _edit_lookup("Q", ("Q", "G_HINT", "W_HINT", "K_HINT"))
+
+
+@app.get("/api/si", response_model=list[SiLookup])
+def get_si():
+    return _edit_lookup("SI", ("AKZ", "TEXT"))
+
+
+@app.get("/api/grdsprung", response_model=list[GrdsprungLookup])
+def get_grdsprung():
+    return _edit_lookup("GRDSPRUNG", ("GRDSP", "TEXT"))
+
+
+@app.get("/api/ausrichtung", response_model=list[AusrichtungLookup])
+def get_ausrichtung():
+    return _edit_lookup("AUSRICHTUNG", ("HR", "HRTEXT", "AUSRICHTUNG"))
+
+
+@app.get("/api/status", response_model=list[StatusLookup])
+def get_status():
+    return _edit_lookup("STATUS", ("STATUS",))
+
+
+@app.get("/api/wertungheini", response_model=list[WertungHeiniLookup])
+def get_wertungheini():
+    return _edit_lookup("WERTUNGHEINI", ("WHEINI", "AZ"))
+
+
+@app.get("/api/wertungkkf", response_model=list[WertungKkfLookup])
+def get_wertungkkf():
+    return _edit_lookup("WERTUNGKKF", ("WKKF", "AZ", "WERTUNG", "K"))
+
+
+@app.get("/api/a", response_model=list[AnforderungLookup])
+def get_anforderungen():
+    return _edit_lookup("A", ("ANFORDERUNG",))
+
+
+@app.get("/api/c", response_model=list[CharakterLookup])
+def get_charakter():
+    return _edit_lookup("C", ("CHARAKTER", "CGRUPPE", "POSNR"))
+
+
+@app.get("/api/e", response_model=list[EignungLookup])
+def get_eignung():
+    return _edit_lookup("E", ("EIGNUNG",))
+
+
+@app.get("/api/info", response_model=list[InfoLookup])
+def get_info():
+    return _edit_lookup("INFO", ("INFO",))
+
+
+@app.get("/api/lage", response_model=list[LageLookup])
+def get_lage():
+    return _edit_lookup("LAGE", ("LAGE",))
+
+
+@app.get("/api/n", response_model=list[NeigungLookup])
+def get_neigung():
+    return _edit_lookup("N", ("NEIGUNG",))
+
+
+@app.get("/api/s", response_model=list[SicherungLookup])
+def get_sicherung():
+    return _edit_lookup("S", ("SIART", "INSS"))
 
 
 def _person_columns(con: sqlite3.Connection) -> set[str]:
@@ -1134,14 +1786,14 @@ def _fetch_person_detail(con: sqlite3.Connection, person_id: int) -> Optional[di
                 SELECT 1 FROM SEILSCHAFT sp
                 WHERE sp.BEGEHUNG_ID = b.ID AND sp.PERSON_ID = ?
             )
-            ORDER BY b.DATUM DESC, b.POSNR DESC, b.ID DESC
+            ORDER BY b.DATUM DESC, {_position_order_sql(con, "BEGEHUNGEN", "b", "b.ID DESC")}
             """,
             role_params + [owner_id, person_id, person_id, owner_id, person_id],
         )
     else:
         begehungen_rows = rows(
             con,
-            """
+            f"""
             SELECT b.ID, b.DATUM, b.WEG_ID, b.NOTIZ,
                    w.WEG,
                    COALESCE(
@@ -1175,7 +1827,7 @@ def _fetch_person_detail(con: sqlite3.Connection, person_id: int) -> Optional[di
                 SELECT 1 FROM SEILSCHAFT sp
                 WHERE sp.BEGEHUNG_ID = b.ID AND sp.PERSON_ID = ?
             )
-            ORDER BY b.DATUM DESC, b.POSNR DESC, b.ID DESC
+            ORDER BY b.DATUM DESC, {_position_order_sql(con, "BEGEHUNGEN", "b", "b.ID DESC")}
             """,
             [person_id, person_id, person_id, person_id, person_id],
         )
@@ -1457,6 +2109,7 @@ def get_gipfel(
             f"SELECT COUNT(*) FROM GIPFEL gp {where}", params
         ).fetchone()[0]
 
+        group_order = "gp.GRUPPE_ID, " if _has_column(con, "GIPFEL", "GRUPPE_ID") else ""
         sql = f"""
             SELECT gp.ID, gp.GIPFEL, gp.NAME2, gp.H, gp.GPS_B, gp.GPS_L,
                    ge.GEBIET, ge.ID as GEBIET_ID,
@@ -1469,7 +2122,7 @@ def get_gipfel(
             LEFT JOIN GEBIETE ge ON ge.ID = gp.GEBIET_ID
             LEFT JOIN GIPFELTYPEN gt ON gt.ID = gp.TYP
             {where}
-            ORDER BY ge.GEBIET, gp.GIPFEL
+            ORDER BY ge.GEBIET, ge.ID, {group_order}{_position_order_sql(con, "GIPFEL", "gp", "gp.GIPFEL")}
             LIMIT ? OFFSET ?
         """
         params = own_params + params + [page_size, (page - 1) * page_size]
@@ -1563,7 +2216,7 @@ def _fetch_gipfel_detail(con, gipfel_id: int):
         LEFT JOIN GRADE g ON g.GRDX = w.GRDX
         {inline_joins}
         WHERE w.GIPFEL_ID = ?
-        ORDER BY w.GRDX, w.WEG
+        ORDER BY {_position_order_sql(con, "WEGE", "w", "w.GRDX, w.WEG")}
     """, own_params + [gipfel_id])
     gipfel["wege"] = wege
     return gipfel
@@ -1578,32 +2231,14 @@ def get_gipfel_detail(gipfel_id: int):
 
 @app.post("/api/gipfel", status_code=201, response_model=GipfelDetail)
 def create_gipfel(payload: GipfelPayload):
-    now = _now_tb_timestamp()
     try:
         with write_db() as con:
-            cur = con.execute(
-                """
-                INSERT INTO GIPFEL (
-                    GEBIET_ID, GIPFEL, NAME2, H, GPS_B, GPS_L, TYP, QG, NOTIZ,
-                    B, X, PRIVAT, INDATE, LASTUPDATE
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'F', 'F', ?, ?, ?)
-                """,
-                (
-                    payload.GEBIET_ID,
-                    payload.GIPFEL,
-                    payload.NAME2,
-                    payload.H,
-                    payload.GPS_B,
-                    payload.GPS_L,
-                    payload.TYP,
-                    payload.QG,
-                    payload.NOTIZ,
-                    payload.PRIVAT or "F",
-                    now,
-                    now,
-                ),
-            )
-            new_id = cur.lastrowid
+            data = payload.model_dump(exclude_unset=True)
+            data.update(B=data.get("B", "F"), X=data.get("X", "F"), PRIVAT=data.get("PRIVAT") or "F",
+                        INDATE=_now_tb_timestamp(), LASTUPDATE=_now_tb_timestamp())
+            _validate_gipfel_data(con, data)
+            _place_record(con, "GIPFEL", data)
+            new_id = _persist_record(con, "GIPFEL", data)
             return _fetch_gipfel_detail(con, new_id)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
@@ -1611,37 +2246,49 @@ def create_gipfel(payload: GipfelPayload):
 
 @app.put("/api/gipfel/{gipfel_id}", response_model=GipfelDetail)
 def update_gipfel(gipfel_id: int, payload: GipfelPayload):
-    now = _now_tb_timestamp()
     try:
         with write_db() as con:
-            existing = one(con, "SELECT ID, PRIVAT FROM GIPFEL WHERE ID = ?", (gipfel_id,))
+            existing = one(con, "SELECT * FROM GIPFEL WHERE ID = ?", (gipfel_id,))
             if not existing:
                 raise HTTPException(status_code=404, detail=f"Gipfel {gipfel_id} not found")
-            con.execute(
-                """
-                UPDATE GIPFEL
-                SET GEBIET_ID = ?, GIPFEL = ?, NAME2 = ?, H = ?, GPS_B = ?, GPS_L = ?,
-                    TYP = ?, QG = ?, NOTIZ = ?, PRIVAT = ?, LASTUPDATE = ?
-                WHERE ID = ?
-                """,
-                (
-                    payload.GEBIET_ID,
-                    payload.GIPFEL,
-                    payload.NAME2,
-                    payload.H,
-                    payload.GPS_B,
-                    payload.GPS_L,
-                    payload.TYP,
-                    payload.QG,
-                    payload.NOTIZ,
-                    payload.PRIVAT if payload.PRIVAT is not None else existing["PRIVAT"],
-                    now,
-                    gipfel_id,
-                ),
-            )
+            data = payload.model_dump(exclude_unset=True)
+            if data.get("PRIVAT", "F") is None:
+                data.pop("PRIVAT")
+            data["LASTUPDATE"] = _now_tb_timestamp()
+            _validate_gipfel_data(con, data, existing)
+            _place_record(con, "GIPFEL", data, existing)
+            _persist_record(con, "GIPFEL", data, gipfel_id)
             return _fetch_gipfel_detail(con, gipfel_id)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
+
+
+def _check_quality(con, value: Optional[int], field: str) -> None:
+    if value is None:
+        return
+    if not -2 <= value <= 3:
+        raise HTTPException(status_code=422, detail=f"Invalid {field}: expected a quality index -2..3")
+    # Supported minimal TB6 schemas lack Q; its fixed quality scale still applies.
+    if _has_table(con, "Q"):
+        _check_reference(con, "Q", value, field)
+
+
+def _validate_gipfel_data(con, data: dict, existing: Optional[dict] = None):
+    _ensure_table_writable(con, "GIPFEL", tuple(data), (("GEBIET_ID", "GEBIETE", "ID"),))
+    _check_reference(con, "GEBIETE", data["GEBIET_ID"], "GEBIET_ID")
+    if "TYP" in data:
+        _check_reference(con, "GIPFELTYPEN", data["TYP"], "TYP")
+    for field in ("QG", "KINDF"):
+        if field in data:
+            _check_quality(con, data[field], field)
+    if "STATUS" in data and data["STATUS"] not in (None, 0):
+        _check_reference(con, "STATUS", data["STATUS"], "STATUS")
+    group_id = data.get("GRUPPE_ID", (existing or {}).get("GRUPPE_ID"))
+    if group_id is not None:
+        _check_reference(con, "GIPFELGRUPPEN", group_id, "GRUPPE_ID")
+        group = one(con, "SELECT GEBIET_ID FROM GIPFELGRUPPEN WHERE ID = ?", (group_id,))
+        if group["GEBIET_ID"] != data["GEBIET_ID"]:
+            raise HTTPException(status_code=422, detail="GRUPPE_ID must belong to GEBIET_ID; explicitly clear or replace the group")
 
 
 @app.delete("/api/gipfel/{gipfel_id}", response_model=DeleteResult)
@@ -1809,13 +2456,82 @@ def get_wege(
             LEFT JOIN GRADE grp ON grp.GRDX = w.GRDXRP
             {inline_joins}
             {where}
-            ORDER BY l.LAND, r.REGION, ge.GEBIET,
-                     CASE WHEN gg.GRUPPE IS NULL THEN 1 ELSE 0 END, gg.GRUPPE,
-                     gp.GIPFEL, w.GRDX, w.WEG
+            ORDER BY {_route_hierarchy_order_sql(con)}
             LIMIT ? OFFSET ?
         """
         query_params = own_params + params + [page_size, (page - 1) * page_size]
         return {"total": total, "page": page, "page_size": page_size, "items": rows(con, sql, query_params)}
+
+
+def _geographic_filter_path(con, filters: dict[str, Optional[int]]) -> Optional[dict]:
+    lookups = (
+        ("gipfel_id", '''SELECT gp.ID AS gipfel_id, gp.GRUPPE_ID AS gruppe_id, gp.GEBIET_ID AS gebiet_id,
+                        ge.REGION_ID AS region_id, r.LAND_ID AS land_id FROM GIPFEL gp
+                        LEFT JOIN GEBIETE ge ON ge.ID = gp.GEBIET_ID LEFT JOIN REGIONEN r ON r.ID = ge.REGION_ID WHERE gp.ID = ?'''),
+        ("gruppe_id", '''SELECT gg.ID AS gruppe_id, gg.GEBIET_ID AS gebiet_id, ge.REGION_ID AS region_id, r.LAND_ID AS land_id
+                        FROM GIPFELGRUPPEN gg LEFT JOIN GEBIETE ge ON ge.ID = gg.GEBIET_ID
+                        LEFT JOIN REGIONEN r ON r.ID = ge.REGION_ID WHERE gg.ID = ?'''),
+        ("gebiet_id", '''SELECT ge.ID AS gebiet_id, ge.REGION_ID AS region_id, r.LAND_ID AS land_id
+                        FROM GEBIETE ge LEFT JOIN REGIONEN r ON r.ID = ge.REGION_ID WHERE ge.ID = ?'''),
+        ("region_id", 'SELECT ID AS region_id, LAND_ID AS land_id FROM REGIONEN WHERE ID = ?'),
+        ("land_id", 'SELECT ID AS land_id FROM LAND WHERE ID = ?'),
+    )
+    for key, query in lookups:
+        if filters[key] is not None:
+            path = one(con, query, (filters[key],))
+            if path is None or any(value is not None and path.get(field) != value for field, value in filters.items()):
+                return None
+            return path
+    return {}
+
+
+def _unfiltered_wege_tree(con, level: str, parent_id: Optional[int], conditions: list[str], params: list, filters: dict):
+    path = _geographic_filter_path(con, filters)
+    if path is None:
+        return {"level": level, **({"gruppen": [], "gipfel": []} if level == "gebiet_children" else {"items": []})}
+    definitions = {
+        "land": ("LAND", "LAND", "l.ID", 'LAND node', None, {"land_id": "node.ID"}),
+        "region": ("REGIONEN", "REGION", "r.ID", 'REGIONEN node', "node.LAND_ID", {"land_id": "node.LAND_ID", "region_id": "node.ID"}),
+        "gebiet": ("GEBIETE", "GEBIET", "ge.ID", 'GEBIETE node LEFT JOIN REGIONEN ar ON ar.ID = node.REGION_ID', "node.REGION_ID",
+                   {"land_id": "ar.LAND_ID", "region_id": "node.REGION_ID", "gebiet_id": "node.ID"}),
+        "gruppe": ("GIPFELGRUPPEN", "GRUPPE", "gp.GRUPPE_ID", 'GIPFELGRUPPEN node LEFT JOIN GEBIETE ag ON ag.ID = node.GEBIET_ID LEFT JOIN REGIONEN ar ON ar.ID = ag.REGION_ID', "node.GEBIET_ID",
+                   {"land_id": "ar.LAND_ID", "region_id": "ag.REGION_ID", "gebiet_id": "node.GEBIET_ID", "gruppe_id": "node.ID"}),
+        "gipfel": ("GIPFEL", "GIPFEL", "gp.ID", 'GIPFEL node LEFT JOIN GEBIETE ag ON ag.ID = node.GEBIET_ID LEFT JOIN REGIONEN ar ON ar.ID = ag.REGION_ID', "node.GEBIET_ID",
+                   {"land_id": "ar.LAND_ID", "region_id": "ag.REGION_ID", "gebiet_id": "node.GEBIET_ID", "gruppe_id": "node.GRUPPE_ID", "gipfel_id": "node.ID"}),
+    }
+    def children(kind: str, grouped: bool = False):
+        table, label, count_key, source, parent_key, fields = definitions[kind]
+        restrictions, query_params = [], list(params)
+        extra = ''
+        if kind == "gipfel":
+            extra = ', node.NAME2'
+        if kind == "gruppe":
+            child_filter = ' AND child.ID = ?' if path.get("gipfel_id") is not None else ''
+            extra = f', (SELECT COUNT(*) FROM GIPFEL child WHERE child.GRUPPE_ID = node.ID{child_filter}) AS N_GIPFEL'
+            if child_filter:
+                query_params.append(path["gipfel_id"])
+        if parent_key:
+            if grouped:
+                parent_key = 'node.GRUPPE_ID'
+            restrictions.append(parent_key + ' = ?')
+            query_params.append(parent_id)
+        if kind == "gipfel" and not grouped:
+            restrictions.append('node.GRUPPE_ID IS NULL')
+        for field, expression in fields.items():
+            if field in path:
+                restrictions.append(expression + ' IS ?')
+                query_params.append(path[field])
+        where = ' WHERE ' + ' AND '.join(restrictions) if restrictions else ''
+        route_where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+        return rows(con, f'''WITH matching_counts AS (
+            SELECT {count_key} AS node_id, COUNT(*) AS N_WEGE {_WEG_HIERARCHY_JOINS}
+            {route_where} GROUP BY {count_key})
+            SELECT node.ID, node.{label}{extra}, COALESCE(mc.N_WEGE, 0) AS N_WEGE FROM {source}
+            LEFT JOIN matching_counts mc ON mc.node_id = node.ID {where}
+            ORDER BY {_position_order_sql(con, table, "node", "node." + label)}''', query_params)
+    if level == "gebiet_children":
+        return {"level": level, "gruppen": children("gruppe"), "gipfel": children("gipfel")}
+    return {"level": level, "items": children("gipfel", True) if level == "gruppe_gipfel" else children(level)}
 
 
 @app.get("/api/wege/tree", response_model=WegeTreeResponse)
@@ -1853,13 +2569,19 @@ def get_wege_tree(
         )
         and_where = (" AND " + " AND ".join(conditions)) if conditions else ""
 
+        content_filtered = bool(search) or grdx_min is not None or grdx_max is not None or (only_mine and owner_id is not None)
+        if not content_filtered and level != "wege":
+            return _unfiltered_wege_tree(con, level, parent_id, conditions, params, {
+                "land_id": land_id, "region_id": region_id, "gebiet_id": gebiet_id, "gruppe_id": gruppe_id, "gipfel_id": gipfel_id,
+            })
+
         if level == "land":
             items = rows(con, f"""
                 SELECT l.ID, l.LAND, COUNT(*) as N_WEGE
                 {_WEG_HIERARCHY_JOINS}
                 WHERE l.ID IS NOT NULL {and_where}
                 GROUP BY l.ID, l.LAND
-                ORDER BY l.LAND
+                ORDER BY l.LAND, l.ID
             """, params)
             return {"level": "land", "items": items}
 
@@ -1869,7 +2591,7 @@ def get_wege_tree(
                 {_WEG_HIERARCHY_JOINS}
                 WHERE r.LAND_ID = ? {and_where}
                 GROUP BY r.ID, r.REGION
-                ORDER BY r.REGION
+                ORDER BY {_position_order_sql(con, "REGIONEN", "r", "r.REGION")}
             """, [parent_id] + params)
             return {"level": "region", "items": items}
 
@@ -1879,7 +2601,7 @@ def get_wege_tree(
                 {_WEG_HIERARCHY_JOINS}
                 WHERE ge.REGION_ID = ? {and_where}
                 GROUP BY ge.ID, ge.GEBIET
-                ORDER BY ge.GEBIET
+                ORDER BY {_position_order_sql(con, "GEBIETE", "ge", "ge.GEBIET")}
             """, [parent_id] + params)
             return {"level": "gebiet", "items": items}
 
@@ -1891,14 +2613,14 @@ def get_wege_tree(
                 {_WEG_HIERARCHY_JOINS}
                 WHERE gp.GEBIET_ID = ? AND gp.GRUPPE_ID IS NOT NULL {and_where}
                 GROUP BY gg.ID, gg.GRUPPE
-                ORDER BY gg.GRUPPE
+                ORDER BY gg.GRUPPE, gg.ID
             """, [parent_id] + params)
             gipfel = rows(con, f"""
                 SELECT gp.ID, gp.GIPFEL, gp.NAME2, COUNT(*) as N_WEGE
                 {_WEG_HIERARCHY_JOINS}
                 WHERE gp.GEBIET_ID = ? AND gp.GRUPPE_ID IS NULL {and_where}
                 GROUP BY gp.ID, gp.GIPFEL, gp.NAME2
-                ORDER BY gp.GIPFEL
+                ORDER BY {_position_order_sql(con, "GIPFEL", "gp", "gp.GIPFEL")}
             """, [parent_id] + params)
             return {"level": "gebiet_children", "gruppen": gruppen, "gipfel": gipfel}
 
@@ -1908,7 +2630,7 @@ def get_wege_tree(
                 {_WEG_HIERARCHY_JOINS}
                 WHERE gp.GRUPPE_ID = ? {and_where}
                 GROUP BY gp.ID, gp.GIPFEL, gp.NAME2
-                ORDER BY gp.GIPFEL
+                ORDER BY {_position_order_sql(con, "GIPFEL", "gp", "gp.GIPFEL")}
             """, [parent_id] + params)
             return {"level": "gruppe_gipfel", "items": items}
 
@@ -1937,9 +2659,61 @@ def get_wege_tree(
             LEFT JOIN GRADE grp ON grp.GRDX = w.GRDXRP
             {inline_joins}
             WHERE w.GIPFEL_ID = ? {and_where}
-            ORDER BY w.GRDX, w.WEG
+            ORDER BY {_position_order_sql(con, "WEGE", "w", "w.GRDX, w.WEG")}
         """, own_params + [parent_id] + params)
         return {"level": "wege", "items": items}
+
+
+# Explicit mappings: request/detail collection, join table, lookup key/table/label.
+ROUTE_ATTRIBUTES = {
+    "anforderung": ("VA", "A", "A", "ANFORDERUNG"),
+    "charakter": ("VC", "C", "C", "CHARAKTER"),
+    "eignung": ("VE", "E", "E", "EIGNUNG"),
+    "info": ("VI", "I", "INFO", "INFO"),
+    "lage": ("VL", "L", "LAGE", "LAGE"),
+    "neigung": ("VN", "N", "N", "NEIGUNG"),
+    "sicherung": ("VS", "S", "S", "SIART"),
+}
+
+
+def _route_attribute_refs(con, weg_id: int, mapping: tuple[str, str, str, str]):
+    table, key, lookup, label = mapping
+    if not _has_table(con, table):
+        return []
+    pos = 'j.POSNR' if _has_column(con, table, "POSNR") else "NULL"
+    has_lookup = _has_table(con, lookup) and _has_column(con, lookup, label)
+    label_sql = f'COALESCE(l."{label}", CAST(j."{key}" AS TEXT))' if has_lookup else f'CAST(j."{key}" AS TEXT)'
+    join = f'LEFT JOIN "{lookup}" l ON l.ID = j."{key}"' if has_lookup else ""
+    return rows(con, f'''
+        SELECT j."{key}" AS ID, {pos} AS POSNR, {label_sql} AS "{label}"
+        FROM "{table}" j {join} WHERE j.WEG_ID = ?
+        ORDER BY {pos} IS NULL, {pos}, j.ID
+    ''', (weg_id,))
+
+
+def _extract_route_attributes(con, data: dict) -> dict[str, list[int]]:
+    collections = {}
+    for name, (table, key, lookup, _) in ROUTE_ATTRIBUTES.items():
+        if name not in data:
+            continue
+        ids = data.pop(name)
+        if ids is None or len(set(ids)) != len(ids):
+            raise HTTPException(status_code=422, detail=f"{name} must be a list of unique lookup IDs")
+        _ensure_table_writable(con, table, ("WEG_ID", key, "POSNR"), (
+            ("WEG_ID", "WEGE", "ID"), (key, lookup, "ID"),
+        ))
+        for lookup_id in ids:
+            _check_reference(con, lookup, lookup_id, name)
+        collections[name] = ids
+    return collections
+
+
+def _replace_route_attributes(con, weg_id: int, collections: dict[str, list[int]]) -> None:
+    for name, ids in collections.items():
+        table, key, _, _ = ROUTE_ATTRIBUTES[name]
+        con.execute(f'DELETE FROM "{table}" WHERE WEG_ID = ?', (weg_id,))
+        con.executemany(f'INSERT INTO "{table}" (WEG_ID, "{key}", POSNR) VALUES (?, ?, ?)',
+                        [(weg_id, lookup_id, pos) for pos, lookup_id in enumerate(ids, 1)])
 
 
 def _fetch_weg_detail(con, weg_id: int):
@@ -2041,41 +2815,8 @@ def _fetch_weg_detail(con, weg_id: int):
         return None
 
     weg["W_KKF_KLASSIKER"] = bool(weg.get("W_KKF_KLASSIKER"))
-    weg["charakter"] = (
-        rows(con, 'SELECT c.CHARAKTER FROM VC vc JOIN "C" c ON c.ID = vc.C WHERE vc.WEG_ID = ?', (weg_id,))
-        if {"VC", "C"} <= existing
-        else []
-    )
-    weg["sicherung"] = (
-        rows(con, "SELECT s.SIART FROM VS vs JOIN S s ON s.ID = vs.S WHERE vs.WEG_ID = ?", (weg_id,))
-        if {"VS", "S"} <= existing
-        else []
-    )
-    weg["anforderung"] = (
-        rows(con, "SELECT a.ANFORDERUNG FROM VA va JOIN A a ON a.ID = va.A WHERE va.WEG_ID = ?", (weg_id,))
-        if {"VA", "A"} <= existing
-        else []
-    )
-    weg["neigung"] = (
-        rows(con, "SELECT n.NEIGUNG FROM VN vn JOIN N n ON n.ID = vn.N WHERE vn.WEG_ID = ?", (weg_id,))
-        if {"VN", "N"} <= existing
-        else []
-    )
-    weg["lage"] = (
-        rows(con, "SELECT lg.LAGE FROM VL vl JOIN LAGE lg ON lg.ID = vl.L WHERE vl.WEG_ID = ?", (weg_id,))
-        if {"VL", "LAGE"} <= existing
-        else []
-    )
-    weg["eignung"] = (
-        rows(con, 'SELECT e.EIGNUNG FROM VE ve JOIN "E" e ON e.ID = ve.E WHERE ve.WEG_ID = ?', (weg_id,))
-        if {"VE", "E"} <= existing
-        else []
-    )
-    weg["info"] = (
-        rows(con, "SELECT i.INFO FROM VI vi JOIN INFO i ON i.ID = vi.I WHERE vi.WEG_ID = ?", (weg_id,))
-        if {"VI", "INFO"} <= existing
-        else []
-    )
+    for collection, mapping in ROUTE_ATTRIBUTES.items():
+        weg[collection] = _route_attribute_refs(con, weg_id, mapping)
 
     if "VAR_ZU" in weg_cols:
         var_inline_select = (
@@ -2094,7 +2835,7 @@ def _fetch_weg_detail(con, weg_id: int):
             else ""
         )
         var_grdo = "w.GRDO" if "GRDO" in weg_cols else "NULL as GRDO"
-        var_order = "w.POSNR, w.GRDX, w.WEG" if "POSNR" in weg_cols else "w.GRDX, w.WEG"
+        var_order = _position_order_sql(con, "WEGE", "w", "w.GRDX, w.WEG")
 
         parent_id = weg.get("VAR_ZU")
         weg["parent_weg"] = (
@@ -2140,7 +2881,7 @@ def _fetch_weg_detail(con, weg_id: int):
         LEFT JOIN BEGSTIL bs ON bs.ID = s.STIL
         LEFT JOIN BEGART bg ON bg.ID = s.ART
         WHERE b.WEG_ID = ?
-        GROUP BY b.ID ORDER BY b.DATUM DESC
+        GROUP BY b.ID ORDER BY b.DATUM DESC, {_position_order_sql(con, "BEGEHUNGEN", "b", "b.ID DESC")}
     """, own_params + [weg_id])
     for beg in weg["begehungen"]:
         beg["EIGENE"] = bool(beg["EIGENE"])
@@ -2156,41 +2897,17 @@ def get_weg_detail(weg_id: int):
 
 @app.post("/api/wege", status_code=201, response_model=WegDetail)
 def create_weg(payload: WegPayload):
-    now = _now_tb_timestamp()
     try:
         with write_db() as con:
-            _check_grades_exist(
-                con,
-                {"GRDX": payload.GRDX, "GRDXOU": payload.GRDXOU, "GRDXRP": payload.GRDXRP},
-            )
-            cur = con.execute(
-                """
-                INSERT INTO WEGE (
-                    GIPFEL_ID, WEG, NAME2, GRDX, GRDXOU, GRDXRP, QW, TYP, VAR_ZU,
-                    NOTIZ, CRUX, TIPP, BESCHREIBUNG,
-                    B, X, A_HEINI, A_KKF, PRIVAT, INDATE, LASTUPDATE
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'F', 'F', 'F', 'F', ?, ?, ?)
-                """,
-                (
-                    payload.GIPFEL_ID,
-                    payload.WEG,
-                    payload.NAME2,
-                    payload.GRDX,
-                    payload.GRDXOU,
-                    payload.GRDXRP,
-                    payload.QW,
-                    payload.TYP,
-                    payload.VAR_ZU,
-                    payload.NOTIZ,
-                    payload.CRUX,
-                    payload.TIPP,
-                    payload.BESCHREIBUNG,
-                    payload.PRIVAT or "F",
-                    now,
-                    now,
-                ),
-            )
-            new_id = cur.lastrowid
+            data = payload.model_dump(exclude_unset=True)
+            collections = _extract_route_attributes(con, data)
+            for field in ("B", "X", "A_HEINI", "A_KKF"):
+                data.setdefault(field, "F")
+            data.update(PRIVAT=data.get("PRIVAT") or "F", INDATE=_now_tb_timestamp(), LASTUPDATE=_now_tb_timestamp())
+            _validate_weg_data(con, data)
+            _place_record(con, "WEGE", data)
+            new_id = _persist_record(con, "WEGE", data)
+            _replace_route_attributes(con, new_id, collections)
             return _fetch_weg_detail(con, new_id)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
@@ -2200,46 +2917,40 @@ def create_weg(payload: WegPayload):
 def update_weg(weg_id: int, payload: WegPayload):
     if payload.VAR_ZU is not None and payload.VAR_ZU == weg_id:
         raise HTTPException(status_code=422, detail="VAR_ZU cannot reference the route itself")
-    now = _now_tb_timestamp()
     try:
         with write_db() as con:
-            existing = one(con, "SELECT ID, PRIVAT FROM WEGE WHERE ID = ?", (weg_id,))
+            existing = one(con, "SELECT * FROM WEGE WHERE ID = ?", (weg_id,))
             if not existing:
                 raise HTTPException(status_code=404, detail=f"Weg {weg_id} not found")
-            _check_grades_exist(
-                con,
-                {"GRDX": payload.GRDX, "GRDXOU": payload.GRDXOU, "GRDXRP": payload.GRDXRP},
-            )
-            con.execute(
-                """
-                UPDATE WEGE
-                SET GIPFEL_ID = ?, WEG = ?, NAME2 = ?, GRDX = ?, GRDXOU = ?, GRDXRP = ?,
-                    QW = ?, TYP = ?, VAR_ZU = ?, NOTIZ = ?, CRUX = ?, TIPP = ?,
-                    BESCHREIBUNG = ?, PRIVAT = ?, LASTUPDATE = ?
-                WHERE ID = ?
-                """,
-                (
-                    payload.GIPFEL_ID,
-                    payload.WEG,
-                    payload.NAME2,
-                    payload.GRDX,
-                    payload.GRDXOU,
-                    payload.GRDXRP,
-                    payload.QW,
-                    payload.TYP,
-                    payload.VAR_ZU,
-                    payload.NOTIZ,
-                    payload.CRUX,
-                    payload.TIPP,
-                    payload.BESCHREIBUNG,
-                    payload.PRIVAT if payload.PRIVAT is not None else existing["PRIVAT"],
-                    now,
-                    weg_id,
-                ),
-            )
+            data = payload.model_dump(exclude_unset=True)
+            collections = _extract_route_attributes(con, data)
+            if data.get("PRIVAT", "F") is None:
+                data.pop("PRIVAT")
+            data["LASTUPDATE"] = _now_tb_timestamp()
+            _validate_weg_data(con, data)
+            _place_record(con, "WEGE", data, existing)
+            _persist_record(con, "WEGE", data, weg_id)
+            _replace_route_attributes(con, weg_id, collections)
             return _fetch_weg_detail(con, weg_id)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
+
+
+def _validate_weg_data(con, data: dict):
+    _ensure_table_writable(con, "WEGE", tuple(data), (("GIPFEL_ID", "GIPFEL", "ID"),))
+    _check_reference(con, "GIPFEL", data["GIPFEL_ID"], "GIPFEL_ID")
+    _check_grades_exist(con, {key: value for key, value in data.items() if key.startswith("GRDX")})
+    for field, lookup in {"SI": "SI", "AUSRICHTUNG": "AUSRICHTUNG", "TYP": "WEGETYPEN", "VAR_ZU": "WEGE"}.items():
+        if field in data:
+            _check_reference(con, lookup, data[field], field)
+    for field, lookup in {
+        "GRDSP": "GRDSPRUNG", "GRDSP_HEINI": "GRDSPRUNG", "GRDSP_KKF": "GRDSPRUNG",
+        "W_HEINI": "WERTUNGHEINI", "W_KKF": "WERTUNGKKF", "STATUS": "STATUS",
+    }.items():
+        if field in data and data[field] not in (None, 0):
+            _check_reference(con, lookup, data[field], field)
+    if "QW" in data:
+        _check_quality(con, data["QW"], "QW")
 
 
 @app.delete("/api/wege/{weg_id}", response_model=DeleteResult)
@@ -2408,7 +3119,7 @@ def get_begehungen(
             LEFT JOIN BEGSTIL bs ON bs.ID = s.STIL
             {where}
             GROUP BY b.ID
-            ORDER BY b.DATUM DESC, b.ID DESC
+            ORDER BY b.DATUM DESC, {_position_order_sql(con, "BEGEHUNGEN", "b", "b.ID DESC")}
             LIMIT ? OFFSET ?
         """
         query_params = role_params + [unscoped_flag] + filter_params + [page_size, (page - 1) * page_size]
@@ -2863,7 +3574,7 @@ def _fetch_begehung_detail(con, beg_id: int):
     """, (beg_id,))
     if not beg:
         return None
-    beg["seilschaft"] = rows(con, """
+    beg["seilschaft"] = rows(con, f"""
         SELECT s.ID, s.PERSON_ID, s.ART as ART_ID, s.STIL as STIL_ID,
                s.VERSUCH, s.V, s.POSNR, s.GRDXBEG, gr.GRDR as GRAD_BEG_TEXT,
                p.NAME, p.VORNAME, p.SPITZNAME,
@@ -2874,14 +3585,23 @@ def _fetch_begehung_detail(con, beg_id: int):
         LEFT JOIN BEGSTIL bs ON bs.ID = s.STIL
         LEFT JOIN GRADE gr ON gr.GRDX = s.GRDXBEG
         WHERE s.BEGEHUNG_ID = ?
-        ORDER BY s.POSNR, s.ID
+        ORDER BY {_position_order_sql(con, "SEILSCHAFT", "s", "s.ID")}
     """, (beg_id,))
     beg.update(_owner_ascent_counters(con, _owner_id(con), beg_id))
     return beg
 
 
 def _insert_seilschaft_entries(con, beg_id: int, entries: list[SeilschaftEntry]) -> None:
-    for idx, entry in enumerate(entries, start=1):
+    route = one(con, '''SELECT w.GRDX, w.GRDXOU, w.GRDXRP FROM WEGE w
+                       JOIN BEGEHUNGEN b ON b.WEG_ID = w.ID WHERE b.ID = ?''', (beg_id,))
+    for entry in entries:
+        _check_reference(con, "PERSONEN", entry.PERSON_ID, "PERSON_ID")
+        _check_reference(con, "BEGART", entry.ART, "ART")
+        _check_reference(con, "BEGSTIL", entry.STIL, "STIL")
+        role = one(con, "SELECT V FROM BEGART WHERE ID = ?", (entry.ART,))
+        style = one(con, "SELECT BEWERTUNG FROM BEGSTIL WHERE ID = ?", (entry.STIL,)) if entry.STIL is not None else None
+        grade = entry.GRDXBEG if "GRDXBEG" in entry.model_fields_set else _derive_ascent_grade(route, style)
+        _check_grades_exist(con, {"GRDXBEG": grade})
         con.execute(
             """
             INSERT INTO SEILSCHAFT (
@@ -2894,12 +3614,21 @@ def _insert_seilschaft_entries(con, beg_id: int, entries: list[SeilschaftEntry])
                 entry.ART,
                 entry.STIL,
                 entry.VERSUCH,
-                entry.V,
-                entry.POSNR if entry.POSNR is not None else idx,
+                "T" if role["V"] == "T" else "F",
+                _append_position(con, "SEILSCHAFT", {"BEGEHUNG_ID": beg_id}),
                 entry.NOTIZ,
-                entry.GRDXBEG,
+                grade,
             ),
         )
+
+
+def _derive_ascent_grade(route: dict, style: Optional[dict]) -> Optional[int]:
+    field = {2: "GRDXOU", 3: "GRDXRP"}.get((style or {}).get("BEWERTUNG"), "GRDX")
+    candidate = route.get(field)
+    if candidate is not None and candidate > 0:
+        return candidate
+    base = route.get("GRDX")
+    return base if base is not None and base > 0 else None
 
 
 @app.get("/api/begehungen/{beg_id}", response_model=BegehungDetail)
@@ -2911,19 +3640,14 @@ def get_begehung_detail(beg_id: int):
 
 @app.post("/api/begehungen", status_code=201, response_model=BegehungDetail)
 def create_begehung(payload: BegehungPayload):
-    now = _now_tb_timestamp()
-    guid = _new_guid()
     try:
         with write_db() as con:
-            cur = con.execute(
-                """
-                INSERT INTO BEGEHUNGEN (
-                    BEG_GUID, WEG_ID, DATUM, NOTIZ, X, DU, INDATE, LASTUPDATE
-                ) VALUES (?, ?, ?, ?, 'F', 'F', ?, ?)
-                """,
-                (guid, payload.WEG_ID, payload.DATUM, payload.NOTIZ, now, now),
-            )
-            beg_id = cur.lastrowid
+            data = payload.model_dump(exclude_unset=True, exclude={"seilschaft"})
+            data.update(BEG_GUID=_new_guid(), X="F", DU="F", INDATE=_now_tb_timestamp(), LASTUPDATE=_now_tb_timestamp())
+            _ensure_table_writable(con, "BEGEHUNGEN", tuple(data), (("WEG_ID", "WEGE", "ID"),))
+            _check_reference(con, "WEGE", data["WEG_ID"], "WEG_ID")
+            _place_record(con, "BEGEHUNGEN", data)
+            beg_id = _persist_record(con, "BEGEHUNGEN", data)
             _insert_seilschaft_entries(con, beg_id, payload.seilschaft)
             return _fetch_begehung_detail(con, beg_id)
     except sqlite3.IntegrityError as exc:
@@ -2932,22 +3656,20 @@ def create_begehung(payload: BegehungPayload):
 
 @app.put("/api/begehungen/{beg_id}", response_model=BegehungDetail)
 def update_begehung(beg_id: int, payload: BegehungPayload):
-    now = _now_tb_timestamp()
     try:
         with write_db() as con:
-            existing = one(con, "SELECT ID FROM BEGEHUNGEN WHERE ID = ?", (beg_id,))
+            existing = one(con, "SELECT * FROM BEGEHUNGEN WHERE ID = ?", (beg_id,))
             if not existing:
                 raise HTTPException(status_code=404, detail=f"Begehung {beg_id} not found")
-            con.execute(
-                """
-                UPDATE BEGEHUNGEN
-                SET WEG_ID = ?, DATUM = ?, NOTIZ = ?, LASTUPDATE = ?
-                WHERE ID = ?
-                """,
-                (payload.WEG_ID, payload.DATUM, payload.NOTIZ, now, beg_id),
-            )
-            con.execute("DELETE FROM SEILSCHAFT WHERE BEGEHUNG_ID = ?", (beg_id,))
-            _insert_seilschaft_entries(con, beg_id, payload.seilschaft)
+            data = payload.model_dump(exclude_unset=True, exclude={"seilschaft"})
+            data["LASTUPDATE"] = _now_tb_timestamp()
+            _ensure_table_writable(con, "BEGEHUNGEN", tuple(data), (("WEG_ID", "WEGE", "ID"),))
+            _check_reference(con, "WEGE", data["WEG_ID"], "WEG_ID")
+            _place_record(con, "BEGEHUNGEN", data, existing)
+            _persist_record(con, "BEGEHUNGEN", data, beg_id)
+            if "seilschaft" in payload.model_fields_set:
+                con.execute("DELETE FROM SEILSCHAFT WHERE BEGEHUNG_ID = ?", (beg_id,))
+                _insert_seilschaft_entries(con, beg_id, payload.seilschaft)
             return _fetch_begehung_detail(con, beg_id)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
@@ -3135,7 +3857,7 @@ def get_stats():
         # Top partners (by ascent count), excluding the owner
         not_owner, p_not_owner = ("s.PERSON_ID <> ?", [owner_id]) if owner_id is not None else ("1 = 1", [])
         top_partners = rows(con, f"""
-            SELECT p.VORNAME || ' ' || p.NAME as NAME, COUNT(*) as N
+            SELECT TRIM(COALESCE(p.VORNAME, '') || ' ' || COALESCE(p.NAME, '')) as NAME, COUNT(*) as N
             FROM SEILSCHAFT s
             JOIN BEGEHUNGEN b ON b.ID = s.BEGEHUNG_ID
             JOIN PERSONEN p ON p.ID = s.PERSON_ID

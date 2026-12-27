@@ -1128,9 +1128,10 @@ def _seed_hierarchy_db():
 def test_hierarchy_lookups_and_wege_filters(client):
     _seed_hierarchy_db()
 
-    # /api/laender excludes countries without regions (Afghanistan)
+    # Empty countries remain available for parent selection and population.
     laender = client.get("/api/laender").json()
     assert [(l["ID"], l["LAND"], l["NKZ"]) for l in laender] == [
+        (3, "Afghanistan", "AFG"),
         (1, "Deutschland", "D"),
         (2, "Tschechische Republik", "CZ"),
     ]
@@ -1164,11 +1165,12 @@ def test_hierarchy_lookups_and_wege_filters(client):
 def test_wege_tree_lazy_levels_and_pruning(client):
     _seed_hierarchy_db()
 
-    # Root level=land returns matching countries with N_WEGE
+    # Unfiltered root includes empty countries so the hierarchy can be populated.
     root = client.get("/api/wege/tree").json()
     assert root == {
         "level": "land",
         "items": [
+            {"ID": 3, "LAND": "Afghanistan", "N_WEGE": 0},
             {"ID": 1, "LAND": "Deutschland", "N_WEGE": 3},
             {"ID": 2, "LAND": "Tschechische Republik", "N_WEGE": 1},
         ],
@@ -2672,9 +2674,9 @@ def test_weg_detail_full_tb6_metadata_and_variant_links(client):
     assert d["W_KKF_TEXT"] == "° *" and d["W_KKF_KLASSIKER"] is True
     assert d["GRAD_KKF_TEXT"] == "VIIa" and d["GRAD_OU_KKF_TEXT"] == "VIIb"
     assert d["GRAD_RP_KKF_TEXT"] is None and d["GRDSP_KKF_TEXT"] is None
-    assert d["lage"] == [{"LAGE": "sonnig"}]
-    assert d["eignung"] == [{"EIGNUNG": "Kinder"}]
-    assert d["info"] == [{"INFO": "sandig"}]
+    assert d["lage"] == [{"ID": 1, "POSNR": None, "LAGE": "sonnig"}]
+    assert d["eignung"] == [{"ID": 2, "POSNR": None, "EIGNUNG": "Kinder"}]
+    assert d["info"] == [{"ID": 1, "POSNR": None, "INFO": "sandig"}]
     assert d["parent_weg"] is None
     assert len(d["varianten"]) == 1
     assert d["varianten"][0]["ID"] == 502
@@ -2773,3 +2775,1015 @@ def test_weg_detail_and_lists_survive_minimal_legacy_schema(tmp_path, monkeypatc
         assert d["GRDSP_TEXT"] is None and d["SI_AKZ"] is None and d["AUSRICHTUNG_HR"] is None
         assert d["lage"] == [] and d["eignung"] == [] and d["info"] == []
         assert d["parent_weg"] is None and d["varianten"] == []
+
+
+def test_edit_ready_details_preserve_optional_metadata(client):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''
+            ALTER TABLE LAND ADD COLUMN TYPISCH TEXT;
+            ALTER TABLE REGIONEN ADD COLUMN POSNR INTEGER;
+            ALTER TABLE GEBIETE ADD COLUMN POSNR INTEGER;
+            ALTER TABLE GIPFEL ADD COLUMN POSNR INTEGER;
+            UPDATE LAND SET TYPISCH = 'T' WHERE ID = 1;
+            UPDATE REGIONEN SET POSNR = 7 WHERE ID = 1;
+            UPDATE GEBIETE SET POSNR = 9, X = 'T' WHERE ID = 10;
+            UPDATE GIPFEL SET POSNR = 11 WHERE ID = 100;
+            UPDATE WEGE SET POSNR = 13 WHERE ID = 1000;
+        ''')
+    assert client.get('/api/laender/1').json()['TYPISCH'] == 'T'
+    assert client.get('/api/regionen/1').json()['POSNR'] == 7
+    area = client.get('/api/gebiete/10').json()
+    assert area['POSNR'] == 9 and area['X'] == 'T'
+    assert client.get('/api/gipfel/100').json()['POSNR'] == 11
+    assert client.get('/api/wege/1000').json()['POSNR'] == 13
+    member = client.get('/api/begehungen/5000').json()['seilschaft'][0]
+    assert member['ART_ID'] == 1 and member['STIL_ID'] == 1
+    assert member['ART'] and member['STIL']
+
+
+@pytest.mark.parametrize('missing_lookup', [False, True])
+def test_route_attributes_keep_ids_with_duplicate_or_missing_labels(client, missing_lookup):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''
+            ALTER TABLE VC ADD COLUMN POSNR INTEGER;
+            INSERT INTO C (ID, CHARAKTER) VALUES (71, 'same'), (72, 'same');
+            INSERT INTO VC (ID, WEG_ID, C, POSNR) VALUES
+                (71, 1000, 71, 2), (72, 1000, 72, 1);
+        ''')
+        if missing_lookup:
+            con.execute('DROP TABLE C')
+    refs = client.get('/api/wege/1000').json()['charakter']
+    assert [(r['ID'], r['POSNR']) for r in refs] == [(72, 1), (71, 2)]
+    assert [r['CHARAKTER'] for r in refs] == (['72', '71'] if missing_lookup else ['same', 'same'])
+
+
+def test_edit_ready_missing_optional_columns_and_ids(client):
+    assert client.get('/api/laender/1').json()['TYPISCH'] is None
+    assert client.get('/api/regionen/1').json()['POSNR'] is None
+    assert client.get('/api/gebiete/10').json()['POSNR'] is None
+    assert client.get('/api/gipfel/100').json()['POSNR'] is None
+    for resource in ('laender', 'regionen', 'gebiete', 'gipfelgruppen', 'gipfel', 'wege', 'begehungen'):
+        response = client.get(f'/api/{resource}/999999')
+        assert response.status_code == 200 and response.json() == {}
+
+
+EDIT_LOOKUPS = {
+    'gesteine': 'GESTEINE', 'skalen': 'SKALEN', 'q': 'Q', 'si': 'SI',
+    'grdsprung': 'GRDSPRUNG', 'ausrichtung': 'AUSRICHTUNG', 'status': 'STATUS',
+    'wertungheini': 'WERTUNGHEINI', 'wertungkkf': 'WERTUNGKKF',
+    'a': 'A', 'c': 'C', 'e': 'E', 'info': 'INFO', 'lage': 'LAGE', 'n': 'N', 's': 'S',
+}
+
+
+@pytest.fixture
+def canonical_client(tmp_path):
+    db_path = tmp_path / 'canonical.sqlite'
+    root = Path(__file__).parent
+    with sqlite3.connect(db_path) as con:
+        con.executescript((root / 'schema/schema.sql').read_text(encoding='utf-8'))
+        con.executescript((root / 'schema/seed_reference.sql').read_text(encoding='utf-8'))
+    yield from _use_db(db_path)
+
+
+@pytest.mark.parametrize('endpoint,table', EDIT_LOOKUPS.items())
+def test_edit_lookup_is_typed_ordered_and_binary_free(canonical_client, endpoint, table):
+    response = canonical_client.get(f'/api/{endpoint}')
+    assert response.status_code == 200
+    data = response.json()
+    assert data and [r['ID'] for r in data] == sorted(r['ID'] for r in data)
+    assert all(not {'GIF', 'SYMBOL', 'G_SYMBOL', 'W_SYMBOL', 'K_SYMBOL'} & r.keys() for r in data)
+    schema = backend.app.openapi()['paths'][f'/api/{endpoint}']['get']['responses']['200']
+    assert '$ref' in schema['content']['application/json']['schema']['items']
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute(f'DROP TABLE "{table}"')
+    missing = canonical_client.get(f'/api/{endpoint}')
+    assert missing.status_code == 200 and missing.json() == []
+
+
+def test_edit_lookups_keep_zero_and_group_parent_scope(client):
+    assert 0 in [r['ID'] for r in client.get('/api/si').json()]
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''
+            INSERT INTO GIPFELGRUPPEN (ID, GEBIET_ID, GRUPPE) VALUES
+                (71, 10, 'Empty group'), (72, 20, 'Other group');
+        ''')
+    response = client.get('/api/gipfelgruppen?gebiet_id=10')
+    assert response.status_code == 200
+    assert response.json() == [{'ID': 71, 'GEBIET_ID': 10, 'GRUPPE': 'Empty group'}]
+    assert client.get('/api/gipfelgruppen?gebiet_id=999').json() == []
+    assert len(client.get('/api/gipfelgruppen').json()) == 2
+
+
+@pytest.mark.parametrize('missing', ['column', 'pk', 'fk'])
+def test_affected_table_guard_rejects_missing_integrity(canonical_client, missing):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('DROP TABLE REGIONEN')
+        columns = 'ID INTEGER' + (' PRIMARY KEY' if missing != 'pk' else '')
+        columns += ', LAND_ID INTEGER, REGION TEXT'
+        if missing != 'column':
+            columns += ', POSNR INTEGER'
+        if missing != 'fk':
+            columns += ', FOREIGN KEY (LAND_ID) REFERENCES LAND(ID) ON DELETE RESTRICT'
+        con.execute(f'CREATE TABLE REGIONEN ({columns})')
+        with pytest.raises(HTTPException) as error:
+            backend._ensure_table_writable(con, 'REGIONEN', ('REGION', 'POSNR'), (('LAND_ID', 'LAND', 'ID'),))
+        assert error.value.status_code == 503
+        assert con.execute('SELECT COUNT(*) FROM REGIONEN').fetchone()[0] == 0
+    # Supported unrelated reads remain operational.
+    assert canonical_client.get('/api/si').status_code == 200
+
+
+def test_affected_table_guard_is_scoped_to_the_requested_table(canonical_client):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('DROP TABLE INFO')
+        backend._ensure_table_writable(con, 'LAND', ('LAND', 'NKZ', 'TYPISCH'))
+        backend._ensure_table_writable(con, 'REGIONEN', ('REGION', 'POSNR'), (('LAND_ID', 'LAND', 'ID'),))
+        with pytest.raises(HTTPException) as error:
+            backend._ensure_table_writable(con, 'DOES_NOT_EXIST', ('ID',))
+        assert error.value.status_code == 503
+    assert canonical_client.get('/api/info').json() == []
+
+
+def test_affected_table_guard_preserves_minimal_reads_and_unrelated_writes(client):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        with pytest.raises(HTTPException) as error:
+            backend._ensure_table_writable(con, 'REGIONEN', ('REGION', 'POSNR', 'B'))
+        assert error.value.status_code == 503
+    assert client.get('/api/regionen/1').status_code == 200
+    assert client.post('/api/personen', json={'NAME': 'Unrelated'}).status_code == 201
+
+
+def test_upper_country_region_writes_round_trip(canonical_client):
+    country = canonical_client.post('/api/laender', json={'LAND': ' Testland ', 'NKZ': ' TL ', 'TYPISCH': 'T'})
+    assert country.status_code == 201
+    land = country.json()
+    assert land['LAND'] == 'Testland' and land['NKZ'] == 'TL' and land['TYPISCH'] == 'T'
+    assert land['regionen'] == [] and land['N_WEGE'] == 0
+    region = canonical_client.post('/api/regionen', json={
+        'REGION': ' First ', 'LAND_ID': land['ID'], 'NAME2': ' Alternate ', 'NOTIZ': ' Note ', 'B': 'T',
+    })
+    assert region.status_code == 201
+    data = region.json()
+    assert data['REGION'] == 'First' and data['LAND_ID'] == land['ID'] and data['LAND'] == 'Testland'
+    assert data['NAME2'] == 'Alternate' and data['NOTIZ'] == 'Note' and data['B'] == 'T'
+    updated = canonical_client.put(f"/api/regionen/{data['ID']}", json={'REGION': 'Renamed'})
+    assert updated.status_code == 200
+    assert updated.json()['NAME2'] == 'Alternate' and updated.json()['B'] == 'T'
+    cleared = canonical_client.put(f"/api/regionen/{data['ID']}", json={'REGION': 'Renamed', 'LAND_ID': None, 'NAME2': None})
+    assert cleared.status_code == 200
+    assert cleared.json()['LAND_ID'] is None and cleared.json()['NAME2'] is None
+    renamed_land = canonical_client.put(f"/api/laender/{land['ID']}", json={'LAND': 'Renamed', 'NKZ': 'TL'})
+    assert renamed_land.status_code == 200 and renamed_land.json()['TYPISCH'] == 'T'
+    assert canonical_client.post('/api/regionen', json={'REGION': 'No country'}).json()['LAND_ID'] is None
+
+
+@pytest.mark.parametrize('resource,payload', [
+    ('laender', {'LAND': ' ', 'NKZ': 'TL'}), ('laender', {'LAND': 'Valid', 'NKZ': ' '}),
+    ('laender', {'LAND': 'Valid', 'NKZ': 'TL', 'TYPISCH': 'X'}),
+    ('regionen', {'REGION': ' '}), ('regionen', {'REGION': 'Valid', 'B': 'X'}),
+    ('regionen', {'REGION': 'Valid', 'LAND_ID': 999999}),
+])
+def test_upper_country_region_invalid_writes_are_atomic(canonical_client, resource, payload):
+    table = 'LAND' if resource == 'laender' else 'REGIONEN'
+    with sqlite3.connect(backend.get_db_path()) as con:
+        before = con.execute(f'SELECT * FROM {table}').fetchall()
+    assert canonical_client.post(f'/api/{resource}', json=payload).status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute(f'SELECT * FROM {table}').fetchall() == before
+
+
+def test_upper_country_region_missing_ids(canonical_client):
+    assert canonical_client.put('/api/laender/99999', json={'LAND': 'Missing', 'NKZ': 'M'}).status_code == 404
+    assert canonical_client.put('/api/regionen/99999', json={'REGION': 'Missing'}).status_code == 404
+
+
+def test_upper_country_region_schema_errors(client):
+    assert client.post('/api/laender', json={'LAND': 'Blocked', 'NKZ': 'B'}).status_code == 503
+    assert client.post('/api/regionen', json={'REGION': 'Blocked'}).status_code == 503
+
+
+def _canonical_region(client):
+    country = client.post('/api/laender', json={'LAND': 'Testland', 'NKZ': 'TL'})
+    assert country.status_code == 201
+    region = client.post('/api/regionen', json={'REGION': 'Region', 'LAND_ID': country.json()['ID']})
+    assert region.status_code == 201
+    return region.json()
+
+
+def test_upper_area_group_round_trip(canonical_client):
+    region = _canonical_region(canonical_client)
+    rock_id = canonical_client.get('/api/gesteine').json()[0]['ID']
+    scale_id = canonical_client.get('/api/skalen').json()[0]['ID']
+    response = canonical_client.post('/api/gebiete', json={
+        'GEBIET': ' Area ', 'REGION_ID': region['ID'], 'NAME2': 'Alias', 'NOTIZ': 'Note',
+        'GESTEIN': rock_id, 'SKALA': scale_id, 'Q': 0, 'B': 'T',
+    })
+    assert response.status_code == 201
+    area = response.json()
+    assert area['GESTEIN_ID'] == rock_id and area['SKALA_ID'] == scale_id
+    assert area['Q'] == 0 and area['B'] == 'T' and area['GEBIET'] == 'Area'
+    update = canonical_client.put(f"/api/gebiete/{area['ID']}", json={'GEBIET': 'Renamed', 'REGION_ID': region['ID']})
+    assert update.status_code == 200
+    assert update.json()['Q'] == 0 and update.json()['NAME2'] == 'Alias' and update.json()['B'] == 'T'
+    group = canonical_client.post('/api/gipfelgruppen', json={
+        'GRUPPE': ' Group ', 'GEBIET_ID': area['ID'], 'QGR': 0, 'KINDFGR': 0, 'B': 'T', 'NOTIZ': 'Group note',
+    })
+    assert group.status_code == 201
+    data = group.json()
+    assert data['QGR'] == 0 and data['KINDFGR'] == 0 and data['B'] == 'T'
+    update = canonical_client.put(f"/api/gipfelgruppen/{data['ID']}", json={
+        'GRUPPE': 'Renamed', 'GEBIET_ID': area['ID'], 'QGR': None, 'NOTIZ': None,
+    })
+    assert update.status_code == 200
+    assert update.json()['QGR'] is None and update.json()['NOTIZ'] is None
+    assert update.json()['KINDFGR'] == 0 and update.json()['B'] == 'T'
+    assert canonical_client.put('/api/gebiete/99999', json={'GEBIET': 'Missing', 'REGION_ID': region['ID']}).status_code == 404
+    assert canonical_client.put('/api/gipfelgruppen/99999', json={'GRUPPE': 'Missing', 'GEBIET_ID': area['ID']}).status_code == 404
+
+
+@pytest.mark.parametrize('field,value', [('REGION_ID', 999999), ('GESTEIN', 999999), ('SKALA', 999999), ('Q', 999999), ('B', 'X'), ('GEBIET', ' ')])
+def test_upper_area_invalid_references_leave_rows_unchanged(canonical_client, field, value):
+    region = _canonical_region(canonical_client)
+    payload = {'GEBIET': 'Area', 'REGION_ID': region['ID'], field: value}
+    response = canonical_client.post('/api/gebiete', json=payload)
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT COUNT(*) FROM GEBIETE').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('field,value', [('GEBIET_ID', 999999), ('QGR', 999999), ('KINDFGR', 999999), ('B', 'X'), ('GRUPPE', ' ')])
+def test_upper_group_invalid_references_leave_rows_unchanged(canonical_client, field, value):
+    region = _canonical_region(canonical_client)
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Area', 'REGION_ID': region['ID']}).json()
+    response = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Group', 'GEBIET_ID': area['ID'], field: value})
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT COUNT(*) FROM GIPFELGRUPPEN').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('fail_move', [False, True])
+def test_upper_group_move_preserves_subtree_and_rolls_back(canonical_client, fail_move):
+    region = _canonical_region(canonical_client)
+    first = canonical_client.post('/api/gebiete', json={'GEBIET': 'First', 'REGION_ID': region['ID']}).json()
+    second = canonical_client.post('/api/gebiete', json={'GEBIET': 'Second', 'REGION_ID': region['ID']}).json()
+    group = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Group', 'GEBIET_ID': first['ID'], 'NOTIZ': 'Keep'}).json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('INSERT INTO GIPFEL (ID, GEBIET_ID, GRUPPE_ID, GIPFEL, PRIVAT, POSNR) VALUES (100, ?, ?, ?, ?, ?)',
+                    (first['ID'], group['ID'], 'Summit', 'F', 7))
+        con.executescript('''
+            INSERT INTO WEGE (ID, GIPFEL_ID, WEG, POSNR) VALUES (100, 100, 'Route', 5);
+            INSERT INTO BEGEHUNGEN (ID, WEG_ID, DATUM, NOTIZ) VALUES (100, 100, '2025-01-01', 'Keep ascent');
+        ''')
+        before_routes = con.execute('SELECT * FROM WEGE').fetchall()
+        before_ascents = con.execute('SELECT * FROM BEGEHUNGEN').fetchall()
+        if fail_move:
+            con.executescript("CREATE TRIGGER refuse_summit_move BEFORE UPDATE OF GEBIET_ID ON GIPFEL BEGIN SELECT RAISE(ABORT, 'blocked'); END;")
+    response = canonical_client.put(f"/api/gipfelgruppen/{group['ID']}", json={'GRUPPE': 'Renamed', 'GEBIET_ID': second['ID']})
+    assert response.status_code == (422 if fail_move else 200)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        expected_area = first['ID'] if fail_move else second['ID']
+        assert con.execute('SELECT GEBIET_ID FROM GIPFELGRUPPEN WHERE ID = ?', (group['ID'],)).fetchone()[0] == expected_area
+        assert con.execute('SELECT GEBIET_ID, GRUPPE_ID, POSNR FROM GIPFEL WHERE ID = 100').fetchone() == (expected_area, group['ID'], 7 if fail_move else 1)
+        assert con.execute('SELECT * FROM WEGE').fetchall() == before_routes
+        assert con.execute('SELECT * FROM BEGEHUNGEN').fetchall() == before_ascents
+    detail = canonical_client.get(f"/api/gipfelgruppen/{group['ID']}").json()
+    assert detail['NOTIZ'] == 'Keep'
+    assert detail['GRUPPE'] == ('Group' if fail_move else 'Renamed')
+    assert detail['gipfel'][0]['ID'] == 100
+
+
+def test_upper_region_area_moves_validate_and_preserve_descendants(canonical_client):
+    region = _canonical_region(canonical_client)
+    other_land = canonical_client.post('/api/laender', json={'LAND': 'Other', 'NKZ': 'O'}).json()
+    other_region = canonical_client.post('/api/regionen', json={'REGION': 'Other', 'LAND_ID': other_land['ID']}).json()
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Area', 'REGION_ID': region['ID'], 'NOTIZ': 'Keep'}).json()
+    group = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Group', 'GEBIET_ID': area['ID']}).json()
+    moved_region = canonical_client.put(f"/api/regionen/{region['ID']}", json={'REGION': 'Region', 'LAND_ID': other_land['ID']})
+    assert moved_region.status_code == 200 and moved_region.json()['LAND'] == 'Other'
+    moved_area = canonical_client.put(f"/api/gebiete/{area['ID']}", json={'GEBIET': 'Area', 'REGION_ID': other_region['ID']})
+    assert moved_area.status_code == 200 and moved_area.json()['NOTIZ'] == 'Keep'
+    assert canonical_client.get(f"/api/gipfelgruppen/{group['ID']}").json()['REGION_ID'] == other_region['ID']
+    failed = canonical_client.put(f"/api/gebiete/{area['ID']}", json={'GEBIET': 'Bad', 'REGION_ID': 99999})
+    assert failed.status_code == 422
+    assert canonical_client.get(f"/api/gebiete/{area['ID']}").json()['GEBIET'] == 'Area'
+
+
+def test_summit_write_full_metadata_and_lossless_update(canonical_client):
+    region = _canonical_region(canonical_client)
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Area', 'REGION_ID': region['ID']}).json()
+    group = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Group', 'GEBIET_ID': area['ID']}).json()
+    payload = {'GIPFEL': 'Summit', 'GEBIET_ID': area['ID'], 'GRUPPE_ID': group['ID'],
+               'NAME2': 'Alias', 'QG': 0, 'KINDF': 0, 'B': 'T', 'X': 'T', 'PRIVAT': 'T',
+               'GPS_B': 0, 'GPS_L': 0, 'STATUS': 2, 'SPERRDATAB': 46, 'SPERRDATBIS': 45, 'NOTIZ': 'Keep'}
+    response = canonical_client.post('/api/gipfel', json=payload)
+    assert response.status_code == 201
+    detail = response.json()
+    assert all(detail[k] == v for k, v in payload.items())
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE GIPFEL SET GIP_GUID = ?, GIPFEL_MID = ? WHERE ID = ?', ('source-guid', 71, detail['ID']))
+    update = canonical_client.put(f"/api/gipfel/{detail['ID']}", json={'GIPFEL': 'Renamed', 'GEBIET_ID': area['ID']})
+    assert update.status_code == 200
+    assert all(update.json()[k] == v for k, v in payload.items() if k != 'GIPFEL')
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT GIP_GUID, GIPFEL_MID FROM GIPFEL WHERE ID = ?', (detail['ID'],)).fetchone() == ('source-guid', 71)
+    cleared = canonical_client.put(f"/api/gipfel/{detail['ID']}", json={
+        'GIPFEL': 'Renamed', 'GEBIET_ID': area['ID'], 'GRUPPE_ID': None, 'SPERRDATBIS': None,
+    })
+    assert cleared.status_code == 200
+    assert cleared.json()['GRUPPE_ID'] is None and cleared.json()['SPERRDATBIS'] is None
+    assert cleared.json()['SPERRDATAB'] == 46
+
+
+@pytest.mark.parametrize('field,value', [('SPERRDATAB', -1), ('SPERRDATBIS', 366), ('B', 'X'), ('KINDF', 99), ('STATUS', 99999)])
+def test_summit_write_rejects_invalid_metadata(canonical_client, field, value):
+    region = _canonical_region(canonical_client)
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Area', 'REGION_ID': region['ID']}).json()
+    response = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Summit', 'GEBIET_ID': area['ID'], field: value})
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT COUNT(*) FROM GIPFEL').fetchone()[0] == 0
+
+
+def test_summit_group_mismatch_and_explicit_clear(canonical_client):
+    region = _canonical_region(canonical_client)
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Area', 'REGION_ID': region['ID']}).json()
+    other = canonical_client.post('/api/gebiete', json={'GEBIET': 'Other', 'REGION_ID': region['ID']}).json()
+    group = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Group', 'GEBIET_ID': area['ID']}).json()
+    summit = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Summit', 'GEBIET_ID': area['ID'], 'GRUPPE_ID': group['ID']}).json()
+    assert canonical_client.put(f"/api/gipfel/{summit['ID']}", json={'GIPFEL': 'Summit', 'GEBIET_ID': other['ID']}).status_code == 422
+    response = canonical_client.put(f"/api/gipfel/{summit['ID']}", json={'GIPFEL': 'Summit', 'GEBIET_ID': other['ID'], 'GRUPPE_ID': None})
+    assert response.status_code == 200 and response.json()['GRUPPE_ID'] is None
+
+
+def test_summit_minimal_write_preserves_unsupplied_metadata(client):
+    response = client.put('/api/gipfel/100', json={'GIPFEL': 'Renamed', 'GEBIET_ID': 10})
+    assert response.status_code == 200
+    assert response.json()['H'] == 381
+    # New metadata requires its own column, without disabling ordinary legacy writes.
+    assert client.put('/api/gipfel/100', json={'GIPFEL': 'Renamed', 'GEBIET_ID': 10, 'KINDF': 0}).status_code == 503
+
+
+def test_route_scalar_write_and_lossless_update(client):
+    payload = {'WEG': 'Full route', 'GIPFEL_ID': 100, 'NAME2': 'Alias', 'GRDX': 7, 'GRDXOU': 8, 'GRDXRP': 8,
+               'GRDSP': 2, 'GRDO': '6+', 'SI': 0, 'AUSRICHTUNG': 4, 'B': 'T', 'X': 'T', 'STATUS': 3,
+               'NR': 12, 'EB_TEXT': 'Historical text', 'EBEG': 1905, 'NOTIZ': 'Keep', 'CRUX': 'Crux',
+               'TIPP': 'Tip', 'BESCHREIBUNG': 'Description', 'PRIVAT': 'T', 'QW': 0,
+               'A_HEINI': 'T', 'W_HEINI': 2, 'GRDX_HEINI': 7, 'GRDXOU_HEINI': 8, 'GRDXRP_HEINI': 8, 'GRDSP_HEINI': 2,
+               'A_KKF': 'T', 'W_KKF': 14, 'GRDX_KKF': 7, 'GRDXOU_KKF': 8, 'GRDXRP_KKF': 8, 'GRDSP_KKF': 2}
+    response = client.post('/api/wege', json=payload)
+    assert response.status_code == 201
+    detail = response.json()
+    assert all(detail[k] == v for k, v in payload.items())
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE WEGE SET WEG_GUID = ?, KEY_TT = ? WHERE ID = ?', ('source-guid', 71, detail['ID']))
+    update = client.put(f"/api/wege/{detail['ID']}", json={'WEG': 'Renamed', 'GIPFEL_ID': 100})
+    assert update.status_code == 200
+    assert all(update.json()[k] == v for k, v in payload.items() if k != 'WEG')
+    assert update.json()['WEG_GUID'] == 'source-guid' and update.json()['KEY_TT'] == 71
+    assert update.json()['SI_AKZ'] == '±'
+    cleared = client.put(f"/api/wege/{detail['ID']}", json={'WEG': 'Renamed', 'GIPFEL_ID': 100, 'GRDO': None, 'SI': None})
+    assert cleared.status_code == 200 and cleared.json()['GRDO'] is None and cleared.json()['SI'] is None
+
+
+@pytest.mark.parametrize('field,value', [('SI', 999), ('AUSRICHTUNG', 999), ('GRDSP', 999), ('W_HEINI', 999), ('W_KKF', 999), ('GRDX_HEINI', 999), ('STATUS', 999), ('B', 'X'), ('A_HEINI', 'X'), ('QW', 99)])
+def test_route_scalar_invalid_update_rolls_back(client, field, value):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        before = con.execute('SELECT * FROM WEGE WHERE ID = 1000').fetchone()
+    response = client.put('/api/wege/1000', json={'WEG': 'Changed', 'GIPFEL_ID': 100, field: value})
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT * FROM WEGE WHERE ID = 1000').fetchone() == before
+
+
+def _canonical_summit(client):
+    region = _canonical_region(client)
+    area = client.post('/api/gebiete', json={'GEBIET': 'Area', 'REGION_ID': region['ID']}).json()
+    summit = client.post('/api/gipfel', json={'GIPFEL': 'Summit', 'GEBIET_ID': area['ID']})
+    assert summit.status_code == 201
+    return summit.json()
+
+
+def _attribute_ids():
+    with sqlite3.connect(backend.get_db_path()) as con:
+        return {name: [row[0] for row in con.execute(f'SELECT ID FROM "{lookup}" ORDER BY ID DESC LIMIT 2')]
+                for name, (_, _, lookup, _) in backend.ROUTE_ATTRIBUTES.items()}
+
+
+def test_route_attributes_replace_all_seven_and_preserve_omissions(canonical_client):
+    summit = _canonical_summit(canonical_client)
+    attributes = _attribute_ids()
+    response = canonical_client.post('/api/wege', json={'WEG': 'Route', 'GIPFEL_ID': summit['ID'], **attributes})
+    assert response.status_code == 201
+    detail = response.json()
+    for name, ids in attributes.items():
+        assert [r['ID'] for r in detail[name]] == ids
+        assert [r['POSNR'] for r in detail[name]] == list(range(1, len(ids) + 1))
+    response = canonical_client.put(f"/api/wege/{detail['ID']}", json={
+        'WEG': 'Renamed', 'GIPFEL_ID': summit['ID'], 'charakter': [],
+    })
+    assert response.status_code == 200 and response.json()['charakter'] == []
+    for name in attributes:
+        if name != 'charakter':
+            assert response.json()[name] == detail[name]
+
+
+@pytest.mark.parametrize('collection', list(backend.ROUTE_ATTRIBUTES))
+def test_route_attributes_invalid_replacement_rolls_back(canonical_client, collection):
+    summit = _canonical_summit(canonical_client)
+    attributes = _attribute_ids()
+    route = canonical_client.post('/api/wege', json={'WEG': 'Route', 'GIPFEL_ID': summit['ID'], **attributes}).json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        before = {table: con.execute(f'SELECT * FROM "{table}" ORDER BY ID').fetchall()
+                  for table in ['WEGE', *[m[0] for m in backend.ROUTE_ATTRIBUTES.values()]]}
+    for invalid in ([999999], [attributes[collection][0]] * 2, None):
+        response = canonical_client.put(f"/api/wege/{route['ID']}", json={
+            'WEG': 'Changed', 'GIPFEL_ID': summit['ID'], **attributes, collection: invalid,
+        })
+        assert response.status_code == 422
+        with sqlite3.connect(backend.get_db_path()) as con:
+            assert all(con.execute(f'SELECT * FROM "{table}" ORDER BY ID').fetchall() == rows for table, rows in before.items())
+
+
+def test_route_attributes_database_failure_rolls_back_every_change(canonical_client):
+    summit = _canonical_summit(canonical_client)
+    attributes = _attribute_ids()
+    route = canonical_client.post('/api/wege', json={'WEG': 'Route', 'GIPFEL_ID': summit['ID'], **attributes}).json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript("CREATE TRIGGER refuse_info BEFORE INSERT ON VI BEGIN SELECT RAISE(ABORT, 'blocked'); END;")
+    response = canonical_client.put(f"/api/wege/{route['ID']}", json={'WEG': 'Changed', 'GIPFEL_ID': summit['ID'], **attributes})
+    assert response.status_code == 422
+    assert canonical_client.get(f"/api/wege/{route['ID']}").json() == route
+
+
+def test_route_and_summit_moves_preserve_source_fields_and_descendants(canonical_client):
+    summit = _canonical_summit(canonical_client)
+    second = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Second', 'GEBIET_ID': summit['GEBIET_ID']}).json()
+    attrs = _attribute_ids()
+    route = canonical_client.post('/api/wege', json={'WEG': 'Route', 'GIPFEL_ID': summit['ID'], **attrs}).json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE WEGE SET WEG_GUID = ?, KEY_BDB = ?, KEY_TB5 = ? WHERE ID = ?', ('original', 71, 'legacy', route['ID']))
+        con.execute('INSERT INTO BEGEHUNGEN (ID, WEG_ID, DATUM, BEG_GUID, DU, DU_TEXT, TB_BEGNR) VALUES (71, ?, ?, ?, ?, ?, ?)',
+                    (route['ID'], '2025-01-01', 'ascent-guid', 'T', 'Historical', 99))
+        con.row_factory = sqlite3.Row
+        before_route = dict(con.execute('SELECT * FROM WEGE WHERE ID = ?', (route['ID'],)).fetchone())
+        before_ascent = dict(con.execute('SELECT * FROM BEGEHUNGEN WHERE ID = 71').fetchone())
+        before_joins = {table: con.execute(f'SELECT * FROM "{table}" ORDER BY ID').fetchall() for table, _, _, _ in backend.ROUTE_ATTRIBUTES.values()}
+    moved = canonical_client.put(f"/api/wege/{route['ID']}", json={'WEG': 'Route', 'GIPFEL_ID': second['ID']})
+    assert moved.status_code == 200 and moved.json()['GIPFEL'] == 'Second'
+    for name in attrs:
+        assert moved.json()[name] == route[name]
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.row_factory = sqlite3.Row
+        after_route = dict(con.execute('SELECT * FROM WEGE WHERE ID = ?', (route['ID'],)).fetchone())
+        assert all(after_route[k] == v for k, v in before_route.items() if k not in ('GIPFEL_ID', 'LASTUPDATE', 'POSNR'))
+        assert dict(con.execute('SELECT * FROM BEGEHUNGEN WHERE ID = 71').fetchone()) == before_ascent
+        assert all(con.execute(f'SELECT * FROM "{table}" ORDER BY ID').fetchall() == rows for table, rows in before_joins.items())
+    region_id = summit['REGION_ID']
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Destination', 'REGION_ID': region_id}).json()
+    moved_summit = canonical_client.put(f"/api/gipfel/{second['ID']}", json={'GIPFEL': 'Second', 'GEBIET_ID': area['ID'], 'GRUPPE_ID': None})
+    assert moved_summit.status_code == 200
+    assert canonical_client.get(f"/api/wege/{route['ID']}").json()['GEBIET_ID'] == area['ID']
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.row_factory = sqlite3.Row
+        assert dict(con.execute('SELECT * FROM BEGEHUNGEN WHERE ID = 71').fetchone()) == before_ascent
+
+
+@pytest.mark.parametrize('gez', [None, 0, 1, 99])
+def test_ascent_number_position_and_read_only_metadata(canonical_client, gez):
+    summit = _canonical_summit(canonical_client)
+    route = canonical_client.post('/api/wege', json={'WEG': 'Route', 'GIPFEL_ID': summit['ID']}).json()
+    response = canonical_client.post('/api/begehungen', json={'WEG_ID': route['ID'], 'DATUM': '2025-01-01', 'GEZ': gez, 'POSNR': 7, 'NOTIZ': 'Keep'})
+    assert response.status_code == 201
+    ascent = response.json()
+    assert ascent['GEZ'] == gez and ascent['POSNR'] == 1
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE BEGEHUNGEN SET DU = ?, DU_TEXT = ?, TB_BEGNR = ?, TB_VORSTEIGER = ? WHERE ID = ?',
+                    ('T', 'Historical', 71, 'Legacy', ascent['ID']))
+        guid = con.execute('SELECT BEG_GUID FROM BEGEHUNGEN WHERE ID = ?', (ascent['ID'],)).fetchone()[0]
+    response = canonical_client.put(f"/api/begehungen/{ascent['ID']}", json={'WEG_ID': route['ID'], 'DATUM': '2025-01-01'})
+    assert response.status_code == 200
+    assert response.json()['GEZ'] == gez and response.json()['POSNR'] == 1 and response.json()['NOTIZ'] == 'Keep'
+    assert response.json()['DU'] == 'T' and response.json()['DU_TEXT'] == 'Historical'
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT BEG_GUID, TB_BEGNR, TB_VORSTEIGER FROM BEGEHUNGEN WHERE ID = ?', (ascent['ID'],)).fetchone() == (guid, 71, 'Legacy')
+
+
+@pytest.mark.parametrize('field,value', [('GEZ', -1), ('GEZ', 100), ('DATUM', '2025-02-30'), ('DATUM', '2025')])
+def test_ascent_invalid_number_or_date_preserves_row_and_team(client, field, value):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        before = con.execute('SELECT * FROM BEGEHUNGEN WHERE ID = 5000').fetchone()
+        team = con.execute('SELECT * FROM SEILSCHAFT WHERE BEGEHUNG_ID = 5000').fetchall()
+    response = client.put('/api/begehungen/5000', json={'WEG_ID': 1000, 'DATUM': '2025-01-01', 'seilschaft': [], field: value})
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT * FROM BEGEHUNGEN WHERE ID = 5000').fetchone() == before
+        assert con.execute('SELECT * FROM SEILSCHAFT WHERE BEGEHUNG_ID = 5000').fetchall() == team
+
+
+def test_ascent_minimal_schema_preserves_omitted_team(client):
+    response = client.put('/api/begehungen/5000', json={'WEG_ID': 1000, 'DATUM': '2025-01-01'})
+    assert response.status_code == 200 and len(response.json()['seilschaft']) == 1
+    assert client.put('/api/begehungen/5000', json={'WEG_ID': 1000, 'DATUM': '2025-01-01', 'GEZ': 1}).status_code == 503
+
+
+@pytest.mark.parametrize('style,expected', [(None, 7), (1, 7), (2, 8), (3, 9), (11, 9), (13, 9)])
+def test_ascent_grade_derives_from_style_and_role(client, style, expected):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''
+            INSERT OR IGNORE INTO GRADE (GRDX, GRDR) VALUES (9, 'VIIc');
+            INSERT OR REPLACE INTO BEGSTIL (ID, STIL, BEWERTUNG) VALUES
+                (1, 'af', 1), (2, 'af (o.U.)', 2), (3, 'RP', 3), (11, 'flash', 3), (13, 'o.s.', 3);
+            UPDATE WEGE SET GRDX = 7, GRDXOU = 8, GRDXRP = 9 WHERE ID = 1000;
+        ''')
+    response = client.post('/api/begehungen', json={'WEG_ID': 1000, 'DATUM': '2025-01-01',
+        'seilschaft': [{'PERSON_ID': 1, 'ART': 1, 'STIL': style, 'V': 'F', 'VERSUCH': 'T', 'NOTIZ': 'Keep'}]})
+    assert response.status_code == 201
+    member = response.json()['seilschaft'][0]
+    assert member['GRDXBEG'] == expected and member['V'] == 'T'
+    assert member['VERSUCH'] == 'T' and member['NOTIZ'] == 'Keep'
+
+
+@pytest.mark.parametrize('base,specific,expected', [(7, None, 7), (7, 0, 7), (None, None, None), (0, 0, None)])
+def test_ascent_grade_missing_specific_or_saxon_grade_fallback(client, base, specific, expected):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE BEGSTIL SET BEWERTUNG = 3 WHERE ID = 2')
+        con.execute('UPDATE WEGE SET GRDX = ?, GRDXRP = ?, GRDO = ? WHERE ID = 1000', (base, specific, '6a'))
+    response = client.post('/api/begehungen', json={'WEG_ID': 1000, 'DATUM': '2025-01-01',
+        'seilschaft': [{'PERSON_ID': 1, 'ART': 2, 'STIL': 2, 'V': 'T'}]})
+    assert response.status_code == 201
+    member = response.json()['seilschaft'][0]
+    assert member['GRDXBEG'] == expected and member['V'] == 'F'
+
+
+@pytest.mark.parametrize('grade', [8, None])
+def test_ascent_grade_explicit_override_or_null_is_preserved(client, grade):
+    response = client.post('/api/begehungen', json={'WEG_ID': 1000, 'DATUM': '2025-01-01',
+        'seilschaft': [{'PERSON_ID': 1, 'ART': 1, 'GRDXBEG': grade}]})
+    assert response.status_code == 201 and response.json()['seilschaft'][0]['GRDXBEG'] == grade
+
+
+def test_ascent_invalid_grade_override_rolls_back_creation(client):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        before = con.execute('SELECT COUNT(*) FROM BEGEHUNGEN').fetchone()[0]
+    response = client.post('/api/begehungen', json={'WEG_ID': 1000, 'DATUM': '2025-01-01',
+        'seilschaft': [{'PERSON_ID': 1, 'ART': 1, 'GRDXBEG': 99999}]})
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT COUNT(*) FROM BEGEHUNGEN').fetchone()[0] == before
+
+
+def test_ascent_team_replacement_preserves_notes_grades_order_and_empty_team(client):
+    team = [{'PERSON_ID': 1, 'ART': 1, 'STIL': 1, 'GRDXBEG': 8, 'POSNR': 2, 'NOTIZ': 'Owner note'},
+            {'PERSON_ID': 2, 'ART': 2, 'STIL': 2, 'GRDXBEG': 7, 'POSNR': 1, 'NOTIZ': 'Partner note'}]
+    response = client.put('/api/begehungen/5000', json={'WEG_ID': 1000, 'DATUM': '2025-01-01', 'seilschaft': team})
+    assert response.status_code == 200
+    members = response.json()['seilschaft']
+    assert [(m['PERSON_ID'], m['GRDXBEG'], m['NOTIZ']) for m in members] == [(1, 8, 'Owner note'), (2, 7, 'Partner note')]
+    assert [m['V'] for m in members] == ['T', 'F']
+    cleared = client.put('/api/begehungen/5000', json={'WEG_ID': 1000, 'DATUM': '2025-01-01', 'seilschaft': []})
+    assert cleared.status_code == 200 and cleared.json()['seilschaft'] == []
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT COUNT(*) FROM BEGEHUNGEN WHERE ID = 5000').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('field', ['PERSON_ID', 'ART', 'STIL', 'GRDXBEG'])
+def test_ascent_team_invalid_reference_rolls_back_entire_update(client, field):
+    with sqlite3.connect(backend.get_db_path()) as con:
+        before = con.execute('SELECT * FROM BEGEHUNGEN WHERE ID = 5000').fetchone()
+        team = con.execute('SELECT * FROM SEILSCHAFT WHERE BEGEHUNG_ID = 5000 ORDER BY ID').fetchall()
+    good = {'PERSON_ID': 1, 'ART': 1, 'STIL': 1, 'GRDXBEG': 7, 'NOTIZ': 'Changed'}
+    bad = {'PERSON_ID': 2, 'ART': 2, 'STIL': 2, 'GRDXBEG': 8, field: 999999}
+    response = client.put('/api/begehungen/5000', json={'WEG_ID': 1000, 'DATUM': '2025-01-02', 'NOTIZ': 'Changed', 'seilschaft': [good, bad]})
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT * FROM BEGEHUNGEN WHERE ID = 5000').fetchone() == before
+        assert con.execute('SELECT * FROM SEILSCHAFT WHERE BEGEHUNG_ID = 5000 ORDER BY ID').fetchall() == team
+
+
+@pytest.mark.parametrize('positions,expected_ids,expected_position', [
+    ([], [], 1), ([2, 1], [2, 1], 3), ([1, 1], [1, 2], 2),
+    ([None, 3, None, 1], [4, 2, 1, 3], 5), ([-5, -2], [1, 2], 1),
+    ([2**63 - 1, 1], [2, 1], 3), ([None, None], [1, 2], 3),
+])
+def test_position_append_handles_complete_scope_and_legacy_values(positions, expected_ids, expected_position):
+    con = sqlite3.connect(':memory:', isolation_level=None)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute('CREATE TABLE WEGE (ID INTEGER PRIMARY KEY, GIPFEL_ID INTEGER, POSNR INTEGER, NOTIZ TEXT)')
+        con.executemany('INSERT INTO WEGE VALUES (?, 100, ?, ?)', [(i, pos, f'note-{i}') for i, pos in enumerate(positions, 1)])
+        con.execute('INSERT INTO WEGE VALUES (99, 200, 999, ?)', ('outside',))
+        con.execute('BEGIN IMMEDIATE')
+        scope = backend._position_scope('WEGE', {'GIPFEL_ID': 100})
+        assert [r['ID'] for r in backend._scope_positions(con, 'WEGE', scope)] == expected_ids
+        allocated = backend._append_position(con, 'WEGE', scope)
+        assert allocated == expected_position
+        con.execute('INSERT INTO WEGE VALUES (100, 100, ?, ?)', (allocated, 'new'))
+        con.execute('COMMIT')
+        assert [r['ID'] for r in backend._scope_positions(con, 'WEGE', scope)] == [*expected_ids, 100]
+        assert tuple(con.execute('SELECT POSNR, NOTIZ FROM WEGE WHERE ID = 99').fetchone()) == (999, 'outside')
+        assert [r[0] for r in con.execute('SELECT NOTIZ FROM WEGE WHERE ID < 99 ORDER BY ID')] == [f'note-{i}' for i in range(1, len(positions) + 1)]
+    finally:
+        con.close()
+
+
+def test_position_helpers_require_transactions_and_rollback_updates():
+    con = sqlite3.connect(':memory:', isolation_level=None)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute('CREATE TABLE REGIONEN (ID INTEGER PRIMARY KEY, LAND_ID INTEGER, POSNR INTEGER)')
+        con.executescript('INSERT INTO REGIONEN VALUES (1, NULL, NULL), (2, NULL, NULL), (3, 7, NULL);')
+        scope = backend._position_scope('REGIONEN', {'LAND_ID': None})
+        with pytest.raises(RuntimeError):
+            backend._append_position(con, 'REGIONEN', scope)
+        con.execute('BEGIN IMMEDIATE')
+        assert backend._append_position(con, 'REGIONEN', scope) == 3
+        con.execute('ROLLBACK')
+        assert all(r[0] is None for r in con.execute('SELECT POSNR FROM REGIONEN'))
+    finally:
+        con.close()
+
+
+def test_positioned_creation_appends_at_each_geographic_level(canonical_client):
+    region = _canonical_region(canonical_client)
+    second_region = canonical_client.post('/api/regionen', json={'REGION': 'Second', 'LAND_ID': region['LAND_ID']}).json()
+    assert region['POSNR'] == 1 and second_region['POSNR'] == 2
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Area', 'REGION_ID': region['ID']}).json()
+    second_area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Second', 'REGION_ID': region['ID']}).json()
+    assert area['POSNR'] == 1 and second_area['POSNR'] == 2
+    summit = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Summit', 'GEBIET_ID': area['ID']}).json()
+    second_summit = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Second', 'GEBIET_ID': area['ID']}).json()
+    assert summit['POSNR'] == 1 and second_summit['POSNR'] == 2
+    route = canonical_client.post('/api/wege', json={'WEG': 'Route', 'GIPFEL_ID': summit['ID']}).json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE WEGE SET POSNR = NULL WHERE ID = ?', (route['ID'],))
+    second_route = canonical_client.post('/api/wege', json={'WEG': 'Second', 'GIPFEL_ID': summit['ID'], 'POSNR': -999}).json()
+    assert second_route['POSNR'] == 2
+    assert canonical_client.get(f"/api/wege/{route['ID']}").json()['POSNR'] == 1
+    updated = canonical_client.put(f"/api/wege/{route['ID']}", json={'WEG': 'Renamed', 'GIPFEL_ID': summit['ID']}).json()
+    assert updated['POSNR'] == 1
+    moved_route = canonical_client.put(f"/api/wege/{second_route['ID']}", json={'WEG': 'Second', 'GIPFEL_ID': second_summit['ID']}).json()
+    assert moved_route['POSNR'] == 1
+    moved_area = canonical_client.put(f"/api/gebiete/{second_area['ID']}", json={'GEBIET': 'Second', 'REGION_ID': second_region['ID']}).json()
+    assert moved_area['POSNR'] == 1
+    moved_summit = canonical_client.put(f"/api/gipfel/{second_summit['ID']}", json={'GIPFEL': 'Second', 'GEBIET_ID': second_area['ID'], 'GRUPPE_ID': None}).json()
+    assert moved_summit['POSNR'] == 1
+
+
+def test_ascent_append_is_day_scoped_and_team_order_ignores_creation_positions(client):
+    # Existing ascent is outside any owner/view filtering performed by the caller.
+    existing_date = client.get('/api/begehungen/5000').json()['DATUM']
+    response = client.post('/api/begehungen', json={'WEG_ID': 1000, 'DATUM': existing_date, 'POSNR': -999,
+        'seilschaft': [{'PERSON_ID': 1, 'ART': 1, 'POSNR': 99}, {'PERSON_ID': 2, 'ART': 2, 'POSNR': -99}]})
+    assert response.status_code == 201
+    ascent = response.json()
+    assert ascent['POSNR'] == 2
+    assert [m['POSNR'] for m in ascent['seilschaft']] == [1, 2]
+    assert [m['PERSON_ID'] for m in ascent['seilschaft']] == [1, 2]
+    assert client.get('/api/begehungen/5000').json()['POSNR'] == 1
+    moved = client.put(f"/api/begehungen/{ascent['ID']}", json={'WEG_ID': 1000, 'DATUM': '2025-01-02'})
+    assert moved.status_code == 200 and moved.json()['POSNR'] == 1
+    assert client.put(f"/api/begehungen/{ascent['ID']}", json={'WEG_ID': 1000, 'DATUM': '2025-01-02', 'POSNR': 8}).status_code == 422
+
+
+def test_group_membership_change_appends_after_existing_group_summits(canonical_client):
+    summit = _canonical_summit(canonical_client)
+    group = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Group', 'GEBIET_ID': summit['GEBIET_ID']}).json()
+    other = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Other', 'GEBIET_ID': summit['GEBIET_ID'], 'GRUPPE_ID': group['ID']}).json()
+    moved = canonical_client.put(f"/api/gipfel/{summit['ID']}", json={'GIPFEL': 'Summit', 'GEBIET_ID': summit['GEBIET_ID'], 'GRUPPE_ID': group['ID']})
+    assert moved.status_code == 200 and moved.json()['POSNR'] == 2
+    assert canonical_client.get(f"/api/gipfel/{other['ID']}").json()['POSNR'] == 1
+
+
+def _seed_reorder_scopes():
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''
+            INSERT OR IGNORE INTO LAND (ID, NKZ, LAND) VALUES (71, 'A', 'A'), (72, 'B', 'B');
+            INSERT INTO REGIONEN (ID, LAND_ID, REGION, POSNR) VALUES
+                (71, 71, 'A', 3), (72, 71, 'B', NULL), (73, 71, 'C', 1), (99, 72, 'Outside', 8);
+            INSERT INTO GEBIETE (ID, REGION_ID, GEBIET, POSNR) VALUES
+                (71, 71, 'A', 3), (72, 71, 'B', NULL), (73, 71, 'C', 1), (99, 72, 'Outside', 8);
+            INSERT INTO GIPFELGRUPPEN (ID, GEBIET_ID, GRUPPE) VALUES (71, 71, 'Group');
+            INSERT INTO GIPFEL (ID, GEBIET_ID, GIPFEL, PRIVAT, POSNR) VALUES
+                (71, 71, 'A', 'F', 3), (72, 71, 'B', 'F', NULL), (73, 71, 'C', 'F', 1), (99, 72, 'Outside', 'F', 8);
+            INSERT INTO WEGE (ID, GIPFEL_ID, WEG, POSNR) VALUES
+                (71, 71, 'A', 3), (72, 71, 'B', NULL), (73, 71, 'C', 1), (99, 72, 'Outside', 8);
+            INSERT INTO BEGEHUNGEN (ID, WEG_ID, DATUM, POSNR) VALUES
+                (71, 71, '2025-01-01', 3), (72, 72, '2025-01-01', NULL),
+                (73, 73, '2025-01-01', 1), (99, 99, '2025-01-02', 8);
+            INSERT INTO PERSONEN (ID, NAME) VALUES (71, 'Owner'), (72, 'Partner');
+            INSERT INTO SEILSCHAFT (ID, BEGEHUNG_ID, PERSON_ID, ART, POSNR, NOTIZ) VALUES
+                (71, 71, 71, 1, 3, 'A'), (72, 71, 72, 1, NULL, 'B'), (73, 71, 71, 1, 1, 'C'), (99, 72, 71, 1, 8, 'Outside');
+        ''')
+
+
+REORDER_ENTITIES = {
+    'regionen': 'REGIONEN', 'gebiete': 'GEBIETE', 'gipfel': 'GIPFEL',
+    'wege': 'WEGE', 'begehungen': 'BEGEHUNGEN', 'seilschaft': 'SEILSCHAFT',
+}
+
+
+@pytest.mark.parametrize('entity,table', REORDER_ENTITIES.items())
+def test_reorder_persists_complete_scope_and_preserves_rows(canonical_client, entity, table):
+    _seed_reorder_scopes()
+    scope = {'datum': '2025-01-01'} if entity == 'begehungen' else {'parent_id': 71}
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.row_factory = sqlite3.Row
+        before = {r['ID']: dict(r) for r in con.execute(f'SELECT * FROM "{table}"')}
+    response = canonical_client.post(f'/api/{entity}/reorder', json={'id': 72, 'anchor_id': 73, 'placement': 'before', **scope})
+    assert response.status_code == 200 and response.json()['ordered_ids'] == [72, 73, 71]
+    assert response.json()['entity'] == entity
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.row_factory = sqlite3.Row
+        after = {r['ID']: dict(r) for r in con.execute(f'SELECT * FROM "{table}"')}
+        assert all(after[i][k] == value for i, row in before.items() for k, value in row.items() if k != 'POSNR')
+        assert after[99] == before[99]
+        assert [after[i]['POSNR'] for i in [72, 73, 71]] == [1, 2, 3]
+    # Move relative to an anchor while omitting a middle sibling from the request.
+    response = canonical_client.post(f'/api/{entity}/reorder', json={'id': 72, 'anchor_id': 71, 'placement': 'after', **scope})
+    assert response.status_code == 200 and response.json()['ordered_ids'] == [73, 71, 72]
+    for moved, anchor, expected in [(72, 99, 422), (99999, 71, 404), (71, 71, 422)]:
+        assert canonical_client.post(f'/api/{entity}/reorder', json={'id': moved, 'anchor_id': anchor, 'placement': 'after', **scope}).status_code == expected
+
+
+def test_reorder_group_scope_null_parent_validation_and_rollback(canonical_client):
+    _seed_reorder_scopes()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE GIPFEL SET GRUPPE_ID = 71 WHERE ID = 72')
+        con.execute('UPDATE REGIONEN SET LAND_ID = NULL WHERE ID IN (71, 72)')
+    assert canonical_client.post('/api/gipfel/reorder', json={'id': 72, 'anchor_id': 71, 'placement': 'before', 'parent_id': 71}).status_code == 422
+    response = canonical_client.post('/api/regionen/reorder', json={'id': 72, 'anchor_id': 71, 'placement': 'before', 'parent_id': None})
+    assert response.status_code == 200 and response.json()['ordered_ids'] == [72, 71]
+    with sqlite3.connect(backend.get_db_path()) as con:
+        before = con.execute('SELECT * FROM WEGE ORDER BY ID').fetchall()
+        con.executescript("CREATE TRIGGER refuse_position BEFORE UPDATE OF POSNR ON WEGE WHEN NEW.ID = 71 BEGIN SELECT RAISE(ABORT, 'blocked'); END;")
+    response = canonical_client.post('/api/wege/reorder', json={'id': 72, 'anchor_id': 73, 'placement': 'before', 'parent_id': 71})
+    assert response.status_code == 422
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT * FROM WEGE ORDER BY ID').fetchall() == before
+    assert canonical_client.post('/api/begehungen/reorder', json={'id': 71, 'anchor_id': 72, 'placement': 'before', 'datum': '2025-02-30'}).status_code == 422
+
+
+def test_reorder_rejects_missing_position_schema(client):
+    response = client.post('/api/regionen/reorder', json={'id': 1, 'anchor_id': 2, 'placement': 'before', 'parent_id': 1})
+    assert response.status_code == 503
+    # Countries and groups deliberately have no ordering endpoint.
+    paths = backend.app.openapi()['paths']
+    assert '/api/laender/reorder' not in paths and '/api/gipfelgruppen/reorder' not in paths
+
+
+def test_default_position_order_is_consistent_across_tree_detail_and_lists(canonical_client):
+    _seed_reorder_scopes()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''
+            INSERT INTO GEBIETE (ID, REGION_ID, GEBIET) VALUES (74, 72, 'Region B area'), (75, 73, 'Region C area');
+            INSERT INTO GIPFEL (ID, GEBIET_ID, GIPFEL, PRIVAT) VALUES
+                (74, 72, 'Area B summit', 'F'), (75, 73, 'Area C summit', 'F'),
+                (76, 74, 'Region B summit', 'F'), (77, 75, 'Region C summit', 'F');
+            INSERT INTO WEGE (ID, GIPFEL_ID, WEG) VALUES
+                (74, 73, 'Summit C route'), (75, 74, 'Area B route'), (76, 75, 'Area C route'),
+                (77, 76, 'Region B route'), (78, 77, 'Region C route');
+            INSERT INTO BEGEHUNGEN (ID, WEG_ID, DATUM, POSNR) VALUES (74, 71, '2025-01-01', 2);
+        ''')
+    expected = [73, 71, 72]
+    for level, parent, detail_path, child_key in [
+        ('region', 71, '/api/laender/71', 'regionen'),
+        ('gebiet', 71, '/api/regionen/71', 'gebiete'),
+        ('gebiet_children', 71, '/api/gebiete/71', 'gipfel'),
+        ('wege', 71, '/api/gipfel/71', 'wege'),
+    ]:
+        tree = canonical_client.get(f'/api/wege/tree?level={level}&parent_id={parent}').json()
+        assert [r['ID'] for r in tree.get('items', tree.get(child_key, []))] == expected
+        detail = canonical_client.get(detail_path).json()
+        assert [r['ID'] for r in detail[child_key]] == expected
+    first = canonical_client.get('/api/wege?gipfel_id=71&page_size=2').json()
+    second = canonical_client.get('/api/wege?gipfel_id=71&page_size=2&page=2').json()
+    assert first['total'] == second['total'] == 3
+    assert [r['ID'] for r in [*first['items'], *second['items']]] == expected
+    assert [r['ID'] for r in canonical_client.get('/api/begehungen/zeit/2025/1/1').json()['items']] == [73, 74, 71, 72]
+    assert [r['ID'] for r in canonical_client.get('/api/begehungen?only_mine=false').json()['items']] == [99, 73, 74, 71, 72]
+    assert [r['ID'] for r in canonical_client.get('/api/wege/71').json()['begehungen']] == [74, 71]
+    assert [r['ID'] for r in canonical_client.get('/api/begehungen/71').json()['seilschaft']] == expected
+
+
+def test_day_reorder_updates_live_history_without_changing_totals_or_legacy_data(canonical_client):
+    _seed_reorder_scopes()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''
+            INSERT INTO NUTZER (ID, PERSON, AVATAR) VALUES (71, 71, 'F');
+            UPDATE WEGE SET GIPFEL_ID = 72 WHERE ID = 72;
+            UPDATE WEGE SET GIPFEL_ID = 73 WHERE ID = 73;
+            INSERT INTO SEILSCHAFT (ID, BEGEHUNG_ID, PERSON_ID, ART) VALUES (74, 73, 71, 10);
+            INSERT INTO BEGEHUNGEN (ID, WEG_ID, DATUM, POSNR, GEZ, TB_BEGNR) VALUES (74, 71, '2025-01-01', 4, 17, 71);
+            INSERT INTO SEILSCHAFT (ID, BEGEHUNG_ID, PERSON_ID, ART, VERSUCH) VALUES (75, 74, 71, 1, 'T');
+            UPDATE BEGEHUNGEN SET GEZ = 17, TB_BEGNR = 71 WHERE ID IN (71, 72, 73);
+        ''')
+        original = con.execute('SELECT ID, GEZ, TB_BEGNR FROM BEGEHUNGEN ORDER BY ID').fetchall()
+    def counters(ascent):
+        data = canonical_client.get(f'/api/begehungen/{ascent}').json()
+        return data['OWNER_BEG_NR'], data['OWNER_VORSTIEG_NR']
+    assert counters(73) == (1, 0)
+    assert counters(71) == (2, 1)
+    assert counters(72) == (3, 2)
+    assert counters(74) == (None, None)
+    assert [canonical_client.get(f'/api/gipfel/{i}').json()['OWNER_GIPFEL_NR'] for i in (73, 71, 72)] == [1, 2, 3]
+    summary = canonical_client.get('/api/stats').json()['summary']
+    result = canonical_client.post('/api/begehungen/reorder', json={
+        'id': 72, 'anchor_id': 73, 'placement': 'before', 'datum': '2025-01-01',
+    })
+    assert result.status_code == 200
+    assert counters(72) == (1, 1)
+    assert counters(73) == (2, 1)
+    assert counters(71) == (3, 2)
+    assert counters(74) == (None, None)
+    assert [canonical_client.get(f'/api/gipfel/{i}').json()['OWNER_GIPFEL_NR'] for i in (72, 73, 71)] == [1, 2, 3]
+    assert canonical_client.get('/api/stats').json()['summary'] == summary
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT ID, GEZ, TB_BEGNR FROM BEGEHUNGEN ORDER BY ID').fetchall() == original
+
+
+@pytest.mark.parametrize('fixture_name', ['mixed_client', 'ownerless_client'])
+@pytest.mark.parametrize('first,last,expected', [
+    (None, 'Weber', 'Weber'), ('', 'Weber', 'Weber'), ('  ', 'Weber', 'Weber'),
+    ('Anna', None, 'Anna'), ('Anna', '', 'Anna'), ('Anna', 'Weber', 'Anna Weber'),
+    (None, None, ''), ('', '', ''),
+])
+def test_statistics_partner_names_are_null_safe_without_changing_counts(request, fixture_name, first, last, expected):
+    client = request.getfixturevalue(fixture_name)
+    before = client.get('/api/stats').json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('UPDATE PERSONEN SET VORNAME = ?, NAME = ? WHERE ID = 2', (first, last))
+    response = client.get('/api/stats')
+    assert response.status_code == 200
+    after = response.json()
+    assert expected in [p['NAME'] for p in after['top_partners']]
+    assert all(isinstance(p['NAME'], str) for p in after['top_partners'])
+    assert sorted(p['N'] for p in after['top_partners']) == sorted(p['N'] for p in before['top_partners'])
+    assert after['summary'] == before['summary']
+
+
+def test_statistics_accepts_partner_created_without_first_name(client):
+    partner = client.post('/api/personen', json={'NAME': 'Weber'})
+    assert partner.status_code == 201
+    ascent = client.post('/api/begehungen', json={
+        'WEG_ID': 1000, 'DATUM': '2025-01-01',
+        'seilschaft': [{'PERSON_ID': 1, 'ART': 1}, {'PERSON_ID': partner.json()['ID'], 'ART': 2}],
+    })
+    assert ascent.status_code == 201
+    response = client.get('/api/stats')
+    assert response.status_code == 200
+    assert {'NAME': 'Weber', 'N': 1} in response.json()['top_partners']
+
+
+def _upper_delete_fixture(client):
+    summit = _canonical_summit(client)
+    outside = _canonical_summit(client)
+    group = client.post('/api/gipfelgruppen', json={'GRUPPE': 'Group', 'GEBIET_ID': summit['GEBIET_ID']}).json()
+    assert client.put(f"/api/gipfel/{summit['ID']}", json={'GIPFEL': 'Summit', 'GEBIET_ID': summit['GEBIET_ID'], 'GRUPPE_ID': group['ID']}).status_code == 200
+    route = client.post('/api/wege', json={'WEG': 'Route', 'GIPFEL_ID': summit['ID'], **_attribute_ids()}).json()
+    outside_route = client.post('/api/wege', json={'WEG': 'Outside variant', 'GIPFEL_ID': outside['ID'], 'VAR_ZU': route['ID']}).json()
+    person = client.post('/api/personen', json={'NAME': 'Owner'}).json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('INSERT INTO NUTZER (ID, PERSON, AVATAR) VALUES (1, ?, ?)', (person['ID'], 'F'))
+        con.execute('INSERT INTO MSL (WEG_ID, NSL) VALUES (?, 2)', (route['ID'],))
+    ascent = client.post('/api/begehungen', json={'WEG_ID': route['ID'], 'DATUM': '2025-01-01',
+        'seilschaft': [{'PERSON_ID': person['ID'], 'ART': 1}]}).json()
+    note = client.post('/api/tagesnotizen', json={'DATUM': '2025-01-01', 'TITEL': 'Keep'}).json()
+    return summit, group, route, ascent, person, note, outside, outside_route
+
+
+@pytest.mark.parametrize('resource,key', [('laender', 'LAND_ID'), ('regionen', 'REGION_ID'), ('gebiete', 'GEBIET_ID'), ('gipfelgruppen', 'group')])
+def test_upper_delete_warns_and_cascades_only_target_subtree(canonical_client, resource, key):
+    summit, group, route, ascent, person, note, outside, outside_route = _upper_delete_fixture(canonical_client)
+    record_id = group['ID'] if key == 'group' else summit[key]
+    path = f'/api/{resource}/{record_id}'
+    warning = canonical_client.delete(path)
+    assert warning.status_code == 409
+    counts = warning.json()['detail']['dependents']
+    assert counts['GIPFEL'] == counts['WEGE'] == counts['BEGEHUNGEN'] == counts['SEILSCHAFT'] == counts['MSL'] == 1
+    assert counts['WEGE_VAR_ZU'] == 1
+    assert all(counts[m[0]] == 2 for m in backend.ROUTE_ATTRIBUTES.values())
+    assert canonical_client.get(f"/api/gipfel/{summit['ID']}").json()['ID'] == summit['ID']
+    result = canonical_client.delete(path + '?force=true')
+    assert result.status_code == 200
+    assert result.json()['deleted']['WEGE_VAR_ZU_CLEARED'] == 1
+    assert canonical_client.get(f"/api/gipfel/{summit['ID']}").json() == {}
+    assert canonical_client.get(f"/api/wege/{route['ID']}").json() == {}
+    assert canonical_client.get(f"/api/begehungen/{ascent['ID']}").json() == {}
+    assert canonical_client.get(f"/api/gipfel/{outside['ID']}").json()['ID'] == outside['ID']
+    remaining = canonical_client.get(f"/api/wege/{outside_route['ID']}").json()
+    assert remaining['WEG'] == 'Outside variant' and remaining['VAR_ZU'] is None
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT NAME FROM PERSONEN WHERE ID = ?', (person['ID'],)).fetchone()[0] == 'Owner'
+        assert con.execute('SELECT TITEL FROM TAGESNOTIZ WHERE ID = ?', (note['ID'],)).fetchone()[0] == 'Keep'
+        assert con.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
+@pytest.mark.parametrize('resource', ['laender', 'regionen', 'gebiete', 'gipfelgruppen'])
+def test_upper_delete_empty_targets_and_missing_ids(canonical_client, resource):
+    country = canonical_client.post('/api/laender', json={'LAND': 'Empty', 'NKZ': 'E'}).json()
+    target = country
+    if resource != 'laender':
+        target = canonical_client.post('/api/regionen', json={'REGION': 'Empty', 'LAND_ID': country['ID']}).json()
+    if resource in ('gebiete', 'gipfelgruppen'):
+        target = canonical_client.post('/api/gebiete', json={'GEBIET': 'Empty', 'REGION_ID': target['ID']}).json()
+    if resource == 'gipfelgruppen':
+        target = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Empty', 'GEBIET_ID': target['ID']}).json()
+    result = canonical_client.delete(f"/api/{resource}/{target['ID']}")
+    assert result.status_code == 200
+    assert sum(result.json()['deleted'].values()) == 1
+    assert canonical_client.delete(f'/api/{resource}/999999').status_code == 404
+
+
+def test_upper_delete_cleans_only_target_typed_tags_and_source_keys(canonical_client):
+    summit, group, route, ascent, person, note, outside, outside_route = _upper_delete_fixture(canonical_client)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        types = dict(con.execute('SELECT TYP, ID FROM ZIELTYPEN'))
+        targets = [('Land', summit['LAND_ID']), ('Region', summit['REGION_ID']), ('Gebiet', summit['GEBIET_ID']),
+                   ('Gruppe', group['ID']), ('Gipfel', summit['ID']), ('Weg', route['ID']),
+                   ('Begehung', ascent['ID']), ('Seilschaft', ascent['seilschaft'][0]['ID'])]
+        con.executemany('INSERT INTO FKEY (ZIEL_TYP, ZIEL_ID, QUELLE_ID, FKEY) VALUES (?, ?, 1, ?)',
+                        [(types[name], target, f'target-{name}') for name, target in targets])
+        con.executemany('INSERT INTO FKEY (ZIEL_TYP, ZIEL_ID, QUELLE_ID, FKEY) VALUES (?, ?, 1, ?)',
+                        [(types['Person'], person['ID'], 'keep-person'), (types['Weg'], outside_route['ID'], 'keep-route')])
+        con.executemany('INSERT INTO VTAG (ZIEL_TYP, ZIEL_ID, NUTZER_ID, TAG_ID, ZEITSTEMPEL) VALUES (?, ?, 1, 1, ?)',
+                        [(types['Weg'], route['ID'], '2025-01-01'), (types['Person'], person['ID'], '2025-01-01'),
+                         (types['Weg'], outside_route['ID'], '2025-01-01')])
+        sources = con.execute('SELECT * FROM QUELLEN').fetchall()
+    path = f"/api/laender/{summit['LAND_ID']}"
+    warning = canonical_client.delete(path)
+    assert warning.status_code == 409
+    assert warning.json()['detail']['dependents']['FKEY'] == 8
+    assert warning.json()['detail']['dependents']['VTAG'] == 1
+    result = canonical_client.delete(path + '?force=true')
+    assert result.status_code == 200
+    assert result.json()['deleted']['FKEY'] == 8 and result.json()['deleted']['VTAG'] == 1
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert sorted(r[0] for r in con.execute('SELECT FKEY FROM FKEY')) == ['keep-person', 'keep-route']
+        assert con.execute('SELECT COUNT(*) FROM VTAG').fetchone()[0] == 2
+        assert con.execute('SELECT * FROM QUELLEN').fetchall() == sources
+        assert con.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
+def test_upper_delete_refuses_unknown_foreign_keys_even_when_forced(canonical_client):
+    summit, group, route, ascent, person, note, outside, outside_route = _upper_delete_fixture(canonical_client)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executescript('''CREATE TABLE EXTRA_REFERENCE (
+            ID INTEGER PRIMARY KEY, WEG_ID INTEGER, BEG_ID INTEGER,
+            FOREIGN KEY (WEG_ID) REFERENCES WEGE(ID) ON DELETE RESTRICT,
+            FOREIGN KEY (BEG_ID) REFERENCES BEGEHUNGEN(ID) ON DELETE RESTRICT);''')
+        con.execute('INSERT INTO EXTRA_REFERENCE VALUES (1, ?, ?)', (route['ID'], ascent['ID']))
+        con.execute('INSERT INTO EXTRA_REFERENCE VALUES (2, ?, NULL)', (outside_route['ID'],))
+    for suffix in ('', '?force=true'):
+        response = canonical_client.delete(f"/api/laender/{summit['LAND_ID']}" + suffix)
+        assert response.status_code == 409
+        assert response.json()['detail']['blocked'] is True
+        assert response.json()['detail']['dependents'] == {'EXTRA_REFERENCE': 1}
+        assert canonical_client.get(f"/api/wege/{route['ID']}").json()['ID'] == route['ID']
+    with sqlite3.connect(backend.get_db_path()) as con:
+        assert con.execute('SELECT COUNT(*) FROM EXTRA_REFERENCE').fetchone()[0] == 2
+        assert con.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
+def test_upper_delete_large_subtree_uses_bounded_parameters(canonical_client, monkeypatch):
+    summit, group, route, ascent, person, note, outside, outside_route = _upper_delete_fixture(canonical_client)
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.executemany('INSERT INTO WEGE (ID, GIPFEL_ID, WEG) VALUES (?, ?, ?)',
+                        [(10000 + i, summit['ID'], f'Route {i}') for i in range(2000)])
+    original_connect = sqlite3.connect
+    def limited_connect(*args, **kwargs):
+        con = original_connect(*args, **kwargs)
+        con.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+        return con
+    monkeypatch.setattr(backend.sqlite3, 'connect', limited_connect)
+    response = canonical_client.delete(f"/api/laender/{summit['LAND_ID']}?force=true")
+    assert response.status_code == 200 and response.json()['deleted']['WEGE'] == 2001
+    assert canonical_client.get(f"/api/wege/{outside_route['ID']}").json()['ID'] == outside_route['ID']
+
+
+def test_empty_hierarchy_is_reachable_and_geographic_scope_does_not_prune(canonical_client):
+    country = canonical_client.post('/api/laender', json={'LAND': 'Empty country', 'NKZ': 'EC'}).json()
+    assert any(r['ID'] == country['ID'] for r in canonical_client.get('/api/laender').json())
+    region = canonical_client.post('/api/regionen', json={'REGION': 'Empty region', 'LAND_ID': country['ID']}).json()
+    area = canonical_client.post('/api/gebiete', json={'GEBIET': 'Empty area', 'REGION_ID': region['ID']}).json()
+    group = canonical_client.post('/api/gipfelgruppen', json={'GRUPPE': 'Empty group', 'GEBIET_ID': area['ID']}).json()
+    summit = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Ungrouped', 'GEBIET_ID': area['ID']}).json()
+    grouped = canonical_client.post('/api/gipfel', json={'GIPFEL': 'Grouped', 'GEBIET_ID': area['ID'], 'GRUPPE_ID': group['ID']}).json()
+    for level, parent_id, expected_id in [('region', country['ID'], region['ID']), ('gebiet', region['ID'], area['ID']), ('gruppe_gipfel', group['ID'], grouped['ID'])]:
+        response = canonical_client.get('/api/wege/tree', params={'level': level, 'parent_id': parent_id})
+        assert response.status_code == 200
+        assert response.json()['items'][0]['ID'] == expected_id and response.json()['items'][0]['N_WEGE'] == 0
+    children = canonical_client.get('/api/wege/tree', params={'level': 'gebiet_children', 'parent_id': area['ID']}).json()
+    assert children['gruppen'] == [{'ID': group['ID'], 'GRUPPE': 'Empty group', 'N_GIPFEL': 1, 'N_WEGE': 0}]
+    assert children['gipfel'] == [{'ID': summit['ID'], 'GIPFEL': 'Ungrouped', 'NAME2': None, 'N_WEGE': 0}]
+    scoped = canonical_client.get('/api/wege/tree', params={'gipfel_id': grouped['ID']}).json()
+    assert scoped['items'] == [{'ID': country['ID'], 'LAND': 'Empty country', 'N_WEGE': 0}]
+    scoped_children = canonical_client.get('/api/wege/tree', params={'level': 'gebiet_children', 'parent_id': area['ID'], 'gipfel_id': grouped['ID']}).json()
+    assert scoped_children['gruppen'][0]['ID'] == group['ID'] and scoped_children['gipfel'] == []
+    assert canonical_client.get('/api/wege/tree', params={'land_id': 1, 'region_id': region['ID']}).json()['items'] == []
+    assert canonical_client.get('/api/wege/tree', params={'gipfel_id': 999999}).json()['items'] == []
+    for filters in ({'search': 'Empty'}, {'grdx_min': 0}, {'grdx_max': 10}):
+        assert canonical_client.get('/api/wege/tree', params=filters).json()['items'] == []
+    person = canonical_client.post('/api/personen', json={'NAME': 'Owner'}).json()
+    with sqlite3.connect(backend.get_db_path()) as con:
+        con.execute('INSERT INTO NUTZER (ID, PERSON, AVATAR) VALUES (1, ?, ?)', (person['ID'], 'F'))
+    assert canonical_client.get('/api/wege/tree?only_mine=true').json()['items'] == []

@@ -117,6 +117,116 @@ The web UI starts in your browser's language if it is German or English, and in 
 
 A prebuilt package that doesn't need Node.js is planned (see issue #9). Until then, the web UI is built locally from source by the setup script.
 
+### Geographic Write API
+
+The backend supports creating (`POST /api/<resource>`) and updating (`PUT /api/<resource>/<id>`) countries, regions, areas, and summit groups. Responses contain complete detail data (201 for create, 200 for update). Interactive API documentation is available at <http://localhost:8000/docs>.
+
+| Resource | Required fields | Optional metadata |
+|---|---|---|
+| `laender` | `LAND`, `NKZ` | `TYPISCH` |
+| `regionen` | `REGION` | `LAND_ID`, `NAME2`, `B`, `NOTIZ` |
+| `gebiete` | `GEBIET`, `REGION_ID` | `NAME2`, `GESTEIN`, `SKALA`, `Q`, `B`, `NOTIZ` |
+| `gipfelgruppen` | `GRUPPE`, `GEBIET_ID` | `QGR`, `KINDFGR`, `B`, `NOTIZ` |
+
+Names and country codes cannot be blank. Flags use `T`/`F`; optional ratings and parent/lookup choices use their stored IDs, including valid zero ratings. Omitted optional fields on update retain their current values; explicit `null` clears nullable fields. Region country is nullable. Unknown update targets return 404, invalid values/references return 422, and databases missing required write columns or PK/FK constraints return 503 without modifying data.
+
+Changing a region's country or an area's region preserves its descendants. Moving a summit group to a different area atomically moves its member summits to that area, preserving membership, route/ascent IDs, and other metadata. Inline geographic/ascent CRUD and drag-and-drop reordering are available.
+
+In `/wege`, use **+ Land** / **+ Country** at root, or the child-add actions in the selected parent's detail pane. An area can add a group or ungrouped summit; a group adds a summit with its area/group already selected; a summit adds a route. Creation asks for the name (and country code for countries), then selects the saved record without removing active filters. If filters exclude it, a status message explains why it is absent from the master view. Failed saves retain the draft; cancellation makes no write. A failed view refresh after a successful write never retries creation automatically.
+
+Use **Bearbeiten** / **Edit** in country, region, area, and group detail to update metadata and parent choices without leaving the explorer. Unchanged optional fields are omitted, preserving stored values even when their lookup labels cannot be resolved; selecting no value explicitly clears nullable fields. Moving an occupied group explains that its summits move too. Save retains the selected ID, updates its ancestors, and clears only incompatible geographic filters; text, grade, owner, and compatible scope filters remain. Failed saves retain the draft, and Cancel makes no write.
+
+| Geographic UI action | Entry point | Behavior |
+|---|---|---|
+| Create | Root country button or parent detail's child-add buttons | Prefilled parent/group, selected saved record, feedback if active filters exclude it |
+| Edit | **Bearbeiten / Edit** in any geographic detail pane | Complete raw metadata initialization; changed optional fields only; basic/advanced route fields |
+| Save | **Speichern / Save** | Validated atomic write and refreshed related views without leaving the explorer |
+| Cancel or navigate away | **Abbrechen / Cancel**, close, replacement, or browser navigation | Dirty drafts require discard confirmation; pending writes cannot be discarded; failures retain drafts |
+| Delete | **Löschen / Delete** in any geographic detail pane | Initial confirmation, separate dependency confirmation, protected-dependency refusal, surviving-parent selection |
+
+Countries, regions, areas, summit groups, summits, and routes all use this workflow. Database names, notes, and lookup labels remain as stored in both UI languages. Positioned siblings can also be reordered using drag handles.
+
+Unfiltered geographic browsing includes empty countries, regions, areas, groups, and summits, with zero route counts. Geographic scope alone retains an empty branch, allowing a fresh database to be populated. Route search, grade filters, and owner-only filtering (when an owner exists) still hide branches without matching routes. `GET /api/laender` includes empty countries for parent selection.
+
+### Safe Hierarchy Deletion
+
+`DELETE /api/laender/<id>`, `/api/regionen/<id>`, `/api/gebiete/<id>`, and `/api/gipfelgruppen/<id>` remove a geographic subtree. With descendants, the initial request returns **409** and per-table counts without changing data. After reviewing those counts, explicitly repeat with `?force=true` to delete atomically. Empty targets delete without a force flag; missing IDs return 404.
+
+**Deleting a summit group deletes its member summits and their routes/ascents—it does not merely detach them.** Cascades include participants, all route attributes, multi-pitch metadata, and target-linked tags/source keys. Surviving routes referring to deleted routes as variants have those links cleared, with counts reported. Other persons, day notes, hierarchy branches, and shared source/lookup tables remain intact. Unknown foreign-key dependents block deletion even with `force=true`; the warning includes `blocked: true`. Failures roll back the complete operation.
+
+Back up valuable logbook data through the existing Database tab or `backup_db.py` before destructive work. Deletion does not automatically create a backup. The geographic UI requires an initial confirmation and, when dependencies are reported, a separate cascade confirmation. Protected dependencies cannot be forced. Success selects a surviving parent; failure retains the current context. Typed API documentation is available under `/docs`.
+
+Unsaved geographic drafts require confirmation before closing, cancelling, replacing the editor, or navigating away (including browser Back/Forward). Pending writes cannot be discarded. Successful saves clear the guard before their own navigation; failed read-query refetches retain the editor snapshot instead of losing the draft. Browser unload protection uses the router's native blocker.
+
+### Summit and Route Write APIs
+
+`POST /api/gipfel` / `PUT /api/gipfel/<id>` require `GIPFEL` and `GEBIET_ID`. Optional summit metadata includes alternate name, height/GPS coordinates, type, quality, note/privacy, `GRUPPE_ID`, child-friendliness (`KINDF`), notable/marked flags (`B`/`X`), and closure status/bounds (`STATUS`, `SPERRDATAB`, `SPERRDATBIS`). A selected group must belong to the selected area. When moving a summit to a different area, explicitly clear or replace an incompatible group; it is never silently detached.
+
+Summit detail **Edit** exposes these fields inline, with unfiltered area choices and area-scoped groups. You can clear a group or create one inline without losing the summit draft; that separately saved group remains if summit editing is cancelled. Seasonal closure controls use day and month only, including partial/year-crossing intervals, and reject 29 February. Unchanged metadata and invalid historical bounds are preserved; explicitly clearing a bound sends null.
+
+Closure bounds are recurring **non-leap-year day numbers**, not full dates: `1..365`, with `0` or `null` unset. Partial bounds and year-crossing intervals are valid (for example `46..45`, 15 February through 14 February). They preserve stored closure metadata, not a live legal-access assessment.
+
+`POST /api/wege` / `PUT /api/wege/<id>` require `WEG` and `GIPFEL_ID`. In addition to existing descriptions, grades, type, variant, quality, notes, and privacy, route writes support `GRDSP`, `GRDO`, `SI`, `AUSRICHTUNG`, `B`, `X`, `STATUS`, `NR`, `EB_TEXT`, `EBEG`, and both guidebooks' `A_*`, `W_*`, `GRDX_*`, `GRDXOU_*`, `GRDXRP_*`, `GRDSP_*` fields (`HEINI` / `KKF`). Zero quality and `SI=0` are valid; zero grade/jump/guidebook/status values are unset sentinels, not protection ratings.
+
+Route detail **Edit** provides basic grade/quality/protection/note fields plus an expandable metadata/guidebook section and seven attribute selectors. Parent summits can be selected by area and paginated without a fixed choice limit. Unchanged fields and memberships are omitted on save; unknown selected IDs remain visible. Attribute data without raw IDs stays read-only rather than guessing from labels. Variant parent references and `EBEG` are exposed as raw numeric fields. Save returns to updated detail while retaining selection and compatible filters.
+
+Route attribute collections accept ordered arrays of unique **lookup IDs**, not join-row IDs:
+
+| Payload collection | Stored membership |
+|---|---|
+| `anforderung` | `VA.A` → `A.ID` |
+| `charakter` | `VC.C` → `C.ID` |
+| `eignung` | `VE.E` → `E.ID` |
+| `info` | `VI.I` → `INFO.ID` |
+| `lage` | `VL.L` → `LAGE.ID` |
+| `neigung` | `VN.N` → `N.ID` |
+| `sicherung` | `VS.S` → `S.ID` |
+
+Omitting a collection preserves its rows; `[]` clears it; explicit `null`, duplicate IDs, or nonexistent lookup IDs are rejected. Scalar changes and all supplied collections commit atomically. Ordinary updates preserve omitted scalar fields and source GUIDs/keys, while explicit null clears nullable metadata. New fields require corresponding write columns/constraints; otherwise the API returns 503 without modifying the database. Route and summit moves retain attached routes/ascents and their IDs.
+
+### Ascent Write API
+
+`POST /api/begehungen` / `PUT /api/begehungen/<id>` require `WEG_ID` and a valid exact `YYYY-MM-DD` `DATUM`. Optional fields include `NOTIZ`, historical route ascent number `GEZ` (`null`/`0` unset, `1..99` numbered), and `POSNR` (unchanged positions only on ordinary updates; use reorder to move). Stored uncertain-date fields (`DU`/`DU_TEXT`), TB5 metadata, and source GUIDs are read-only and preserved by ordinary updates. Historical records without a valid exact date cannot be saved through this strict-date API; no fuzzy-date editor or conversion is provided.
+
+`seilschaft` is an ordered participant list: each member requires `PERSON_ID` and role ID `ART`, and can include style ID `STIL`, attempt flag `VERSUCH` (`T`/`F`), participant `NOTIZ`, `POSNR`, and `GRDXBEG`. Omitting the list on update preserves existing members; supplying a list replaces them atomically; `[]` clears participants without deleting the ascent.
+
+The backend derives member `V` from `BEGART.V`, even if a conflicting flag is sent. An omitted `GRDXBEG` derives from the route and style: no style/`af` uses base `GRDX`, `af (o.U.)` uses `GRDXOU`, and `RP`/`flash`/`o.s.` uses `GRDXRP`, with base fallback when the style-specific grade is unset. Without a usable Saxon grade the result is null, not a conversion of `GRDO`. An explicit valid grade overrides derivation; explicit null remains null. Attempts stay attempts. Invalid references or a later participant failure roll back the whole ascent/team write.
+
+This implements write-time derivation for #23, not #5's deferred statistics enhancements, #3's ranked partner picker, or #31's multi-pitch editor.
+
+### Log and Edit Ascents
+
+Use **+ Begehung / + Ascent** in either a route detail pane (route prefilled) or a climbing-day pane (date prefilled). Both use the same editor for exact date, unfiltered searchable/paginated route choice, historical route number `GEZ`, notes, and rope-team members. Add/remove members, choose person/role/style, mark attempts, and optionally override the ascent grade. Existing grades, including empty grades, are preserved until you explicitly choose automatic grading. Editing only ascent metadata leaves the existing team unchanged.
+
+Save opens the ascent through its existing detail link and refreshes related route, temporal, person, and statistics data. Route logging follows the existing link to Begehungen; browser Back returns to the route. Day logging keeps the day and active filters. Open an ascent row to **Bearbeiten / Edit** or **Löschen / Delete**; deleting requires confirmation and returns to the surviving day, while date edits move the selected day context when needed. Failed saves retain drafts and errors; Cancel and navigation never automatically write.
+
+**Heute / Today**, **Zuletzt verwendetes Datum / Last used date**, and **Letzte Seilschaft wiederholen / Repeat last rope team** reuse only successful saves during the current app session. Today uses the local calendar. The other helpers are initially disabled, shared across both entry points, and reset on reload. Repeat copies people, roles, styles, attempts, and order—not notes or manual grade overrides. Grades derive afresh for the target route. Failed/cancelled saves do not update helpers.
+
+Uncertain dates and TB5/source metadata stay read-only. If a historical ascent has a valid exact stored date, that date is locked while supported metadata remains editable. Without a valid exact date, Edit is disabled with an explanation; confirmed deletion remains available. No fuzzy-date conversion, multi-pitch editing, or ranked partner picker is provided.
+
+### Stored Ordering and Reorder API
+
+Geographic siblings use existing `POSNR` ascending, nulls last, then ID. Countries and summit groups have no position column and remain alphabetical; area children keep groups first, then ungrouped summits. Flat routes retain hierarchy grouping instead of comparing positions from unrelated parents. Ascent lists are newest-date-first with ascending day order; participants use ascent-scoped order. Supported databases without optional position columns retain their legacy read order.
+
+New positioned records and parent/group/date moves append last among **all** destination siblings, including records hidden by filters or pagination. Null-position siblings are normalized without changing their relative order. Creation ignores client-supplied numeric positions; explicit team replacement uses the submitted list order. Ordinary edits preserve position.
+
+`POST /api/<resource>/reorder` accepts `id`, `anchor_id`, and `placement` (`before`/`after`), plus the following scope:
+
+| Resource | Scope |
+|---|---|
+| `regionen` | `parent_id`: country ID, or `null` for countryless regions |
+| `gebiete` | `parent_id`: region ID |
+| `gipfel` | `parent_id`: area ID; `gruppe_id`: group ID or `null` for ungrouped summits |
+| `wege` | `parent_id`: summit ID |
+| `begehungen` | `datum`: exact ISO date, across all routes and owners |
+| `seilschaft` | `parent_id`: ascent ID |
+
+For example, move route 12 before route 10 in summit 3: `POST /api/wege/reorder` with `{"id":12,"anchor_id":10,"placement":"before","parent_id":3}`. Both records must belong to that scope. The response contains `entity`, committed `ordered_ids`, and scope fields. The server updates the complete scope atomically, preserving hidden siblings, metadata, and IDs. Missing targets return 404, self/cross-scope/invalid-date requests 422, and unavailable write schema 503. Reordering is not re-parenting. Failed updates roll back; refreshed live ascent/lead counters and summit discovery ordinals follow the new day order without changing totals or historical numbering.
+
+Use the **⠿** handle in the geographic tree, parent-child or route tables, climbing-day ascents, and rope-team collections. Drag by mouse or touch to a before/after drop indicator. For keyboard use, focus the handle, press Enter, use arrow keys to choose a valid position (Tab switches drop targets), and press Enter to drop; Escape cancels. React Aria supplies screen-reader instructions and localized drop feedback in the selected UI language. Handles do not open rows; row actions, expansion, filters, and selection remain separate.
+
+Drops never re-parent or cross a summit group, route parent, climbing day, or ascent team. Countries and summit groups have no handles. Self and unsupported targets are rejected without writing. The server uses complete scopes, even when siblings are hidden on another page or by filters. Persisted moves wait for successful storage and refresh; failures keep the committed order with a retryable error. Participant **draft** moves only change form order until Save; persisted team moves preserve existing participant IDs and metadata. All interactions use the already installed React Aria library, without an additional drag-and-drop dependency or internet service.
+
 ### Migration Promotion
 
 `migrate_to_sqlite.py` produces a candidate at `TB6.sqlite.candidate` and runs the

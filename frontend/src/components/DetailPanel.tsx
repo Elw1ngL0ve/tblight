@@ -3,6 +3,7 @@ import { useSyncExternalStore, type ReactNode } from 'react'
 import { Button, Dialog, Heading, Modal, ModalOverlay } from 'react-aria-components'
 import { useI18n } from '../i18n/LocaleProvider.tsx'
 import styles from './DetailPanel.module.css'
+import { useEditGuard } from './EditorGuard.tsx'
 
 const WIDE_MEDIA_QUERY = '(min-width: 960px)'
 
@@ -70,12 +71,15 @@ interface DetailPanelProps {
   title: ReactNode
   subtitle?: ReactNode
   mode?: DetailPanelMode
+  actions?: ReactNode
   children: ReactNode
 }
 
-export function DetailPanel({ isOpen, onClose, title, subtitle, mode = 'modal', children }: DetailPanelProps) {
+export function DetailPanel({ isOpen, onClose, title, subtitle, mode = 'modal', actions, children }: DetailPanelProps) {
   const { t } = useI18n()
   const isWide = useIsWideViewport()
+  const guard = useEditGuard()
+  const close = () => guard.requestDiscard(onClose)
   const renderInline = mode === 'inline' || (mode === 'responsive' && isWide)
 
   if (!isOpen) return null
@@ -84,11 +88,12 @@ export function DetailPanel({ isOpen, onClose, title, subtitle, mode = 'modal', 
     return (
       <aside className={styles.inlinePanel} aria-label={typeof title === 'string' ? title : undefined}>
         <div className={styles.dialog}>
-          <Button className={styles.close} onPress={onClose} aria-label={t('panel.close')}>
+          <Button className={styles.close} onPress={close} aria-label={t('panel.close')}>
             ✕
           </Button>
           <h2 className={styles.title}>{title}</h2>
           {subtitle ? <div className={styles.sub}>{subtitle}</div> : null}
+          {actions}
           {children}
         </div>
       </aside>
@@ -101,18 +106,19 @@ export function DetailPanel({ isOpen, onClose, title, subtitle, mode = 'modal', 
       isOpen={isOpen}
       isDismissable
       onOpenChange={(open) => {
-        if (!open) onClose()
+        if (!open) close()
       }}
     >
       <Modal className={styles.panel}>
         <Dialog className={styles.dialog}>
-          <Button className={styles.close} onPress={onClose} aria-label={t('panel.close')}>
+          <Button className={styles.close} onPress={close} aria-label={t('panel.close')}>
             ✕
           </Button>
           <Heading slot="title" className={styles.title}>
             {title}
           </Heading>
           {subtitle ? <div className={styles.sub}>{subtitle}</div> : null}
+          {actions}
           {children}
         </Dialog>
       </Modal>

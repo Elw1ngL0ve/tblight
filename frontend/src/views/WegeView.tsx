@@ -1,10 +1,10 @@
 import { useNavigate } from '@tanstack/react-router'
 import { useState } from 'react'
-import { Checkbox, ToggleButton, ToggleButtonGroup } from 'react-aria-components'
+import { Button, Checkbox, ToggleButton, ToggleButtonGroup } from 'react-aria-components'
 import { useGebiete, useGrades, useLaender, useOwner, useRegionen, useWege } from '../api/queries.ts'
-import type { Gebiet, Land, Region, WegeFilterParams, WegListItem } from '../api/types.ts'
+import type { Gebiet, HierarchyEntity, Land, Region, WegeFilterParams, WegListItem } from '../api/types.ts'
 import { RouteGrade, TagList } from '../components/Badges.tsx'
-import { DataTable } from '../components/DataTable.tsx'
+import { OrderedTable } from '../components/OrderedTable.tsx'
 import { FilterBar, PrimaryButton, SearchField, SelectField } from '../components/FilterBar.tsx'
 import { HierarchyBreadcrumb } from '../components/HierarchyBreadcrumb.tsx'
 import { Paginator } from '../components/Paginator.tsx'
@@ -29,6 +29,10 @@ import { wegeRoute } from '../router.tsx'
 import { HierarchyDetailPane, useSelectedHierarchyPath } from './HierarchyDetailPane.tsx'
 import { WegeTree } from './WegeTree.tsx'
 import styles from './WegeView.module.css'
+import { HierarchyCreatePanel, type CreationContext } from './HierarchyCreatePanel.tsx'
+import { searchAfterMove } from '../domain/hierarchy-edit.ts'
+import editStyles from '../components/EditControls.module.css'
+import { useEditGuard } from '../components/EditorGuard.tsx'
 
 const PAGE_SIZE = 50
 
@@ -225,7 +229,9 @@ function WegeList({
     <QueryView query={wege}>
       {(data) => (
         <>
-          <DataTable<WegListItem>
+          <OrderedTable<WegListItem>
+            position={(w) => ({ entity: 'wege', id: w.ID, parentId: w.GIPFEL_ID })}
+            textValue={(w) => orDash(w.WEG)}
             label={t('wege.table')}
             rows={data.items}
             rowKey={(w) => w.ID}
@@ -284,6 +290,9 @@ export function WegeView() {
   const laender = useLaender()
   const regionen = useRegionen()
   const gebiete = useGebiete()
+  const [creating, setCreating] = useState<CreationContext | null>(null)
+  const [excludedCreated, setExcludedCreated] = useState<HierarchyNodeKey | null>(null)
+  const guard = useEditGuard()
 
   const viewMode: WegeViewMode = search.view ?? (search.page !== undefined ? 'list' : 'tree')
   const page = search.page ?? 1
@@ -335,6 +344,30 @@ export function WegeView() {
     void navigate({ search: (prev) => ({ ...prev, sel: undefined }) })
   }
 
+  const createChild = (entity: HierarchyEntity) => {
+    if (!selected || !selectedPath || entity === 'land') return
+    if (entity === 'gipfel' && selected.level === 'gruppe') {
+      if (selectedPath.gebietId == null) return
+      guard.requestDiscard(() => setCreating({ entity, parentId: selectedPath.gebietId!, gruppeId: selected.id, parentName: selectedPath.gebietName ?? String(selectedPath.gebietId) }))
+    } else {
+      const parentName = selectedPath.landName && selected.level === 'land' ? selectedPath.landName
+        : selected.level === 'region' ? selectedPath.regionName : selected.level === 'gebiet' ? selectedPath.gebietName : selectedPath.gipfelName
+      guard.requestDiscard(() => setCreating({ entity, parentId: selected.id, parentName: parentName ?? String(selected.id) }))
+    }
+  }
+
+  const deletedNode = () => {
+    if (!selected || !selectedPath) { closeDetail(); return }
+    const parent = selected.level === 'weg' ? { level: 'gipfel' as const, id: selectedPath.gipfelId }
+      : selected.level === 'gipfel' ? selectedPath.gruppeId != null ? { level: 'gruppe' as const, id: selectedPath.gruppeId } : { level: 'gebiet' as const, id: selectedPath.gebietId }
+        : selected.level === 'gruppe' ? { level: 'gebiet' as const, id: selectedPath.gebietId }
+          : selected.level === 'gebiet' ? { level: 'region' as const, id: selectedPath.regionId }
+            : selected.level === 'region' ? { level: 'land' as const, id: selectedPath.landId } : null
+    const segment = parent?.id != null && parent.id > 0 ? { ...parent, id: parent.id, key: formatNodeKey(parent.level, parent.id), label: '', active: true }
+      : { level: 'root' as const, label: '', active: true }
+    void navigate({ replace: true, search: (previous) => searchAfterMove(searchForBreadcrumbClick(previous, segment), selectedPath) })
+  }
+
   return (
     <>
       <WegeFilters
@@ -375,7 +408,12 @@ export function WegeView() {
         onSelect={(segment) => void navigate({ search: (prev) => searchForBreadcrumbClick(prev, segment) })}
       />
 
-      <div className={selected ? `${styles.workspace} ${styles.workspaceSplit}` : styles.workspace}>
+      <div className={editStyles.actions}>
+        <Button type="button" className={editStyles.button} onPress={() => guard.requestDiscard(() => setCreating({ entity: 'land' }))}>{t('edit.addEntity', { entity: t('land.title') })}</Button>
+        {excludedCreated === search.sel ? <output>{t('edit.savedExcluded')}</output> : null}
+      </div>
+
+      <div className={selected || creating ? `${styles.workspace} ${styles.workspaceSplit}` : styles.workspace}>
         <div className={styles.master}>
           {viewMode === 'tree' ? (
             <WegeTree
@@ -397,8 +435,13 @@ export function WegeView() {
           )}
         </div>
 
-        {selected ? (
-          <HierarchyDetailPane selected={selected} onClose={closeDetail} onSelect={selectNode} mode="responsive" />
+        {creating ? <HierarchyCreatePanel key={JSON.stringify(creating)} context={creating} filters={filterParams} onCancel={() => setCreating(null)} onCreated={(id, excluded) => {
+          const key = formatNodeKey(creating.entity, id)
+          setExcludedCreated(excluded ? key : null)
+          setCreating(null)
+          selectNodeKey(key)
+        }} /> : selected ? (
+          <HierarchyDetailPane selected={selected} onClose={closeDetail} onSelect={selectNode} mode="responsive" onCreateChild={selectedPath ? createChild : undefined} onMoved={(path) => { void navigate({ search: (previous) => searchAfterMove(previous, path) }) }} onDeleted={deletedNode} />
         ) : null}
       </div>
     </>

@@ -33,6 +33,14 @@ class DeleteResult(BaseModel):
     deleted: dict[str, int]
 
 
+class ReorderResult(BaseModel):
+    entity: Literal["regionen", "gebiete", "gipfel", "wege", "begehungen", "seilschaft"]
+    ordered_ids: list[int]
+    parent_id: Optional[int] = None
+    gruppe_id: Optional[int] = None
+    datum: Optional[str] = None
+
+
 # ── Owner & Static Lookups ───────────────────────────────────────────────────
 
 
@@ -63,6 +71,7 @@ class LandRegionItem(BaseModel):
 
 class LandDetail(BaseModel):
     ID: int
+    TYPISCH: Optional[str] = None
     LAND: str
     NKZ: Optional[str]
     N_REGIONEN: int
@@ -91,6 +100,7 @@ class RegionGebietItem(BaseModel):
 
 class RegionDetail(BaseModel):
     ID: int
+    POSNR: Optional[int] = None
     B: Optional[str] = None
     REGION: str
     NAME2: Optional[str]
@@ -136,6 +146,8 @@ class WegeTreeGruppeItem(BaseModel):
 
 class GebietDetail(BaseModel):
     ID: int
+    POSNR: Optional[int] = None
+    X: Optional[str] = None
     Q: Optional[int] = None
     B: Optional[str] = None
     GESTEIN_ID: Optional[int] = None
@@ -278,6 +290,107 @@ class WegetypLookup(BaseModel):
 # ── Gipfel ───────────────────────────────────────────────────────────────────
 
 
+class GesteinLookup(BaseModel):
+    ID: int
+    GESTEIN: Optional[str]
+
+
+class SkalaLookup(BaseModel):
+    ID: int
+    SKALA: Optional[str]
+    AKZ: Optional[str]
+
+
+class QualityLookup(BaseModel):
+    ID: int
+    Q: Optional[str]
+    G_HINT: Optional[str]
+    W_HINT: Optional[str]
+    K_HINT: Optional[str]
+
+
+class SiLookup(BaseModel):
+    ID: int
+    AKZ: Optional[str]
+    TEXT: Optional[str]
+
+
+class GrdsprungLookup(BaseModel):
+    ID: int
+    GRDSP: Optional[int]
+    TEXT: Optional[str]
+
+
+class AusrichtungLookup(BaseModel):
+    ID: int
+    HR: Optional[str]
+    HRTEXT: Optional[str]
+    AUSRICHTUNG: Optional[str]
+
+
+class StatusLookup(BaseModel):
+    ID: int
+    STATUS: Optional[str]
+
+
+class WertungHeiniLookup(BaseModel):
+    ID: int
+    WHEINI: Optional[str]
+    AZ: Optional[str]
+
+
+class WertungKkfLookup(BaseModel):
+    ID: int
+    WKKF: Optional[str]
+    AZ: Optional[str]
+    WERTUNG: Optional[int]
+    K: Optional[str]
+
+
+class AnforderungLookup(BaseModel):
+    ID: int
+    ANFORDERUNG: Optional[str]
+
+
+class CharakterLookup(BaseModel):
+    ID: int
+    CHARAKTER: Optional[str]
+    CGRUPPE: Optional[str]
+    POSNR: Optional[int]
+
+
+class EignungLookup(BaseModel):
+    ID: int
+    EIGNUNG: Optional[str]
+
+
+class InfoLookup(BaseModel):
+    ID: int
+    INFO: Optional[str]
+
+
+class LageLookup(BaseModel):
+    ID: int
+    LAGE: Optional[str]
+
+
+class NeigungLookup(BaseModel):
+    ID: int
+    NEIGUNG: Optional[str]
+
+
+class SicherungLookup(BaseModel):
+    ID: int
+    SIART: Optional[str]
+    INSS: Optional[str]
+
+
+class GruppeLookup(BaseModel):
+    ID: int
+    GRUPPE: str
+    GEBIET_ID: int
+
+
 class GipfelListItem(BaseModel):
     ID: int
     GIPFEL: str
@@ -314,6 +427,7 @@ class GipfelWeg(BaseModel):
 
 class GipfelDetail(BaseModel):
     ID: int
+    POSNR: Optional[int] = None
     OWNER_GIPFEL_NR: Optional[int] = None
     OWNER_N_BEGEHUNGEN: Optional[int] = None
     KINDF: Optional[int] = None
@@ -475,31 +589,36 @@ WegeTreeResponse = Annotated[
 ]
 
 
-class WegCharakterTag(BaseModel):
+class RouteAttributeRef(BaseModel):
+    ID: Optional[int] = None
+    POSNR: Optional[int] = None
+
+
+class WegCharakterTag(RouteAttributeRef):
     CHARAKTER: str
 
 
-class WegSicherungTag(BaseModel):
+class WegSicherungTag(RouteAttributeRef):
     SIART: str
 
 
-class WegAnforderungTag(BaseModel):
+class WegAnforderungTag(RouteAttributeRef):
     ANFORDERUNG: str
 
 
-class WegNeigungTag(BaseModel):
+class WegNeigungTag(RouteAttributeRef):
     NEIGUNG: str
 
 
-class WegLageTag(BaseModel):
+class WegLageTag(RouteAttributeRef):
     LAGE: str
 
 
-class WegEignungTag(BaseModel):
+class WegEignungTag(RouteAttributeRef):
     EIGNUNG: str
 
 
-class WegInfoTag(BaseModel):
+class WegInfoTag(RouteAttributeRef):
     INFO: str
 
 
@@ -525,6 +644,7 @@ class WegBegehung(BaseModel):
 
 class WegDetail(BaseModel):
     ID: int
+    POSNR: Optional[int] = None
     WEG_GUID: Optional[str] = None
     GIPFEL_ID: int
     WEG: Optional[str]
