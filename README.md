@@ -122,7 +122,7 @@ A prebuilt package that doesn't need Node.js is planned (see issue #9). Until th
 The backend supports creating (`POST /api/<resource>`) and updating (`PUT /api/<resource>/<id>`) countries, regions, areas, and summit groups. Responses contain complete detail data (201 for create, 200 for update). Interactive API documentation is available at <http://localhost:8000/docs>.
 
 | Resource | Required fields | Optional metadata |
-|---|---|---|
+| --- | --- | --- |
 | `laender` | `LAND`, `NKZ` | `TYPISCH` |
 | `regionen` | `REGION` | `LAND_ID`, `NAME2`, `B`, `NOTIZ` |
 | `gebiete` | `GEBIET`, `REGION_ID` | `NAME2`, `GESTEIN`, `SKALA`, `Q`, `B`, `NOTIZ` |
@@ -137,7 +137,7 @@ In `/wege`, use **+ Land** / **+ Country** at root, or the child-add actions in 
 Use **Bearbeiten** / **Edit** in country, region, area, and group detail to update metadata and parent choices without leaving the explorer. Unchanged optional fields are omitted, preserving stored values even when their lookup labels cannot be resolved; selecting no value explicitly clears nullable fields. Moving an occupied group explains that its summits move too. Save retains the selected ID, updates its ancestors, and clears only incompatible geographic filters; text, grade, owner, and compatible scope filters remain. Failed saves retain the draft, and Cancel makes no write.
 
 | Geographic UI action | Entry point | Behavior |
-|---|---|---|
+| --- | --- | --- |
 | Create | Root country button or parent detail's child-add buttons | Prefilled parent/group, selected saved record, feedback if active filters exclude it |
 | Edit | **Bearbeiten / Edit** in any geographic detail pane | Complete raw metadata initialization; changed optional fields only; basic/advanced route fields |
 | Save | **Speichern / Save** | Validated atomic write and refreshed related views without leaving the explorer |
@@ -173,7 +173,7 @@ Route detail **Edit** provides basic grade/quality/protection/note fields plus a
 Route attribute collections accept ordered arrays of unique **lookup IDs**, not join-row IDs:
 
 | Payload collection | Stored membership |
-|---|---|
+| --- | --- |
 | `anforderung` | `VA.A` → `A.ID` |
 | `charakter` | `VC.C` → `C.ID` |
 | `eignung` | `VE.E` → `E.ID` |
@@ -184,6 +184,42 @@ Route attribute collections accept ordered arrays of unique **lookup IDs**, not 
 
 Omitting a collection preserves its rows; `[]` clears it; explicit `null`, duplicate IDs, or nonexistent lookup IDs are rejected. Scalar changes and all supplied collections commit atomically. Ordinary updates preserve omitted scalar fields and source GUIDs/keys, while explicit null clears nullable metadata. New fields require corresponding write columns/constraints; otherwise the API returns 503 without modifying the database. Route and summit moves retain attached routes/ascents and their IDs.
 
+### Alpine / Multi-pitch Metadata (MSL)
+
+`GET /api/wege/<id>` exposes resolved `TYP_TEXT` alongside raw `TYP` and a typed `msl` object:
+
+- `status`: `unavailable` (missing `MSL` table or `WEG_ID` column), `absent` (no rows), `single` (one row, including sparse all-null rows), or `conflict` (multiple rows for the same route, all returned in ascending `ID` order without silently picking one).
+- `records`: raw `ID`, `WEG_ID`, `NSL`, `L`, stored time strings `TZ`/`TK`/`TA`, `EINSTUFUNG`, `GRDXUIAA`/`GRDXAUIAA`/`GRDAUIAA` (preserving `0` = `A0`), plain-text notes `ZUSTIEG`/`EINSTIEG`/`ABSTIEG`/`SICHERUNG`, read-only `APUNKT`, and resolved `GRAD_UIAA_TEXT` / `GRAD_OBL_UIAA_TEXT` from `GRADEUIAA` (unknown references retain raw IDs with `null` labels).
+- `GET /api/gradeuiaa` returns ordered `GRDXUIAA`/`GRDUIAA` reference rows (for example `14 = VI+`, `15 = VII-`, `16 = VII`), or `[]` when `GRADEUIAA` is absent.
+
+`POST /api/wege` and `PUT /api/wege/<id>` accept an optional nested `msl` payload in the same atomic transaction as route fields and attributes:
+
+- Omitting `msl` preserves all stored `MSL` rows (including on databases without `MSL` or routes with duplicate `MSL` rows).
+- Passing an object (for example `{"NSL": 11, "L": 400, "TZ": "0,5", "GRDXUIAA": 15, "GRDAUIAA": 0}`, or `{}` for a sparse row) creates one row when absent or updates only the supplied subfields on the sole existing row, preserving row `ID`, read-only `APUNKT`, and omitted subfields. Passing `null` for a subfield clears it.
+- Passing `"msl": null` removes the sole `MSL` row (or is a no-op when absent). Route type (`TYP`) and `MSL` remain independent: adding, editing, or removing `MSL` never changes `TYP`.
+- Newly supplied or changed values are validated: `NSL` and `L` must be positive 64-bit integers; `TZ`/`TK`/`TA` accept nonnegative decimal hours with comma or dot (`"1,5"` / `"1.5"` → `"1.5"`, blank clears to `null`, untouched legacy strings stay unchanged); `GRDXUIAA`/`GRDXAUIAA` must exist in `GRADEUIAA`; `GRDAUIAA` is `null` or `0..5` (`0 = A0`). Invalid values return **422**, duplicate `MSL` conflicts return **409**, and missing/incompatible `MSL` or `GRADEUIAA` schema returns **503**—rolling back the entire route save.
+
+When a route unexpectedly has multiple `MSL` rows (`msl.status = "conflict"`), normal `MSL` edits and removal are refused with **409** while ordinary route edits omitting `msl` remain available. To resolve a conflict manually, delete one chosen duplicate via `DELETE /api/wege/<weg_id>/msl/<msl_id>`:
+
+- Returns **200** with `{"deleted": {"MSL": 1}}`, preserving the route, route type, surviving `MSL` rows, and ascents.
+- Returns **404** if the route or `MSL` row does not exist or belongs to another route, **409** if no duplicate conflict remains or unsupported foreign-key dependents block deletion, and **503** if `MSL` write schema/constraints are unavailable.
+- Selected-row deletion is irreversible and has no `force` flag; back up valuable logbook data via the Database tab or `backup_db.py` first.
+- Route and hierarchy subtree deletion counts and cascades all supported `MSL` rows (including duplicates) regardless of `WEGE.TYP`, while refusing or rolling back with **409** (even with `force=true`) when nonempty unsupported legacy `SL` / `SLBEGEHUNGEN` dependents exist.
+
+Inline route and ascent responses (`GET /api/wege`, `/api/wege/tree?level=wege`, `/api/gipfel/<id>` routes, `/api/begehungen`, `/api/begehungen/zeit/<y>/<m>/<d>` items, and `/api/begehungen/<id>`) include `TYP`, `TYP_TEXT`, `MSL_COUNT`, `MSL_NSL`, and `MSL_L` from a grouped 1:1 `MSL` summary:
+
+- `MSL_COUNT` is `null` when `MSL` schema is unavailable, `0` when absent, `1` for a single row (exposing `MSL_NSL`/`MSL_L` when populated), or `> 1` on duplicate conflicts (leaving `MSL_NSL`/`MSL_L` as `null` rather than picking a row, and never duplicating displayed routes, ascents, counts, or page boundaries).
+
+In the web UI, route detail displays one collapsible **Alpin / Mehrseillänge** (**Alpine / Multi-pitch**) section whenever `MSL` exists or `TYP = 10` (never from summit type alone): it shows route type, populated pitches, climbing meters, decimal-hour approach/climbing/descent times as stored, UIAA/obligatory/aid ratings (preserving `A0` and identifying unresolved IDs as `#<id>`), grade breakdown, multiline approach/start/descent/protection notes, and all conflicting rows on duplicate `MSL`. Compact indicators (`11 SL · 400 m` / `11 p · 400 m`, `Alpin` / `Alpine`, `MSL` / `Multi-pitch` for sparse rows, or `MSL-Konflikt (n)`) appear inline across the geographic tree, flat route list, summit route table, flat ascent list, climbing-day ascents, and ascent detail without per-row route-detail requests.
+
+Both route creation from a summit pane (**+ Weg / + Route**) and route detail **Bearbeiten / Edit** expose independent route-type selection and the shared **Alpin / Mehrseillänge** form section:
+
+- Offered open when `MSL` exists, `TYP = 10`, or the selected summit is an alpine summit (`GIPFEL.TYP = 2`, showing a non-binding hint), and opt-in on any route.
+- Collapsing or hiding the section never removes stored data; removing a sole `MSL` row requires clicking **MSL-Daten entfernen… / Remove MSL metadata…**, confirming the removal intent (undoable before Save), and saving—leaving route type and ascents unchanged.
+- Unchanged fields, legacy decimal-comma times, and unresolved legacy UIAA IDs remain preserved on save; failed saves retain the draft with an error, and dirty navigation uses the existing confirmation guard.
+- When duplicate `MSL` rows exist, normal `MSL` editing is disabled while ordinary route edits remain available. In route detail, each conflicting record provides a **Datensatz #\<id\> löschen / Delete record #\<id\>** action with explicit confirmation; once one row remains, normal `MSL` editing resumes and all route/ascent indicators refresh.
+- Scope exclusions: per-pitch `SL`/`SLBEGEHUNGEN` models/UI, separate alpine ascent editors, original-grade conversion, and multi-pitch statistics/analytics remain out of scope.
+
 ### Ascent Write API
 
 `POST /api/begehungen` / `PUT /api/begehungen/<id>` require `WEG_ID` and a valid exact `YYYY-MM-DD` `DATUM`. Optional fields include `NOTIZ`, historical route ascent number `GEZ` (`null`/`0` unset, `1..99` numbered), and `POSNR` (unchanged positions only on ordinary updates; use reorder to move). Stored uncertain-date fields (`DU`/`DU_TEXT`), TB5 metadata, and source GUIDs are read-only and preserved by ordinary updates. Historical records without a valid exact date cannot be saved through this strict-date API; no fuzzy-date editor or conversion is provided.
@@ -192,7 +228,7 @@ Omitting a collection preserves its rows; `[]` clears it; explicit `null`, dupli
 
 The backend derives member `V` from `BEGART.V`, even if a conflicting flag is sent. An omitted `GRDXBEG` derives from the route and style: no style/`af` uses base `GRDX`, `af (o.U.)` uses `GRDXOU`, and `RP`/`flash`/`o.s.` uses `GRDXRP`, with base fallback when the style-specific grade is unset. Without a usable Saxon grade the result is null, not a conversion of `GRDO`. An explicit valid grade overrides derivation; explicit null remains null. Attempts stay attempts. Invalid references or a later participant failure roll back the whole ascent/team write.
 
-This implements write-time derivation for #23, not #5's deferred statistics enhancements, #3's ranked partner picker, or #31's multi-pitch editor.
+This implements write-time derivation for #23, not #5's deferred statistics enhancements or #3's ranked partner picker; route-level multi-pitch editing is described under *Alpine / Multi-pitch Metadata (MSL)* above.
 
 ### Log and Edit Ascents
 
@@ -202,7 +238,7 @@ Save opens the ascent through its existing detail link and refreshes related rou
 
 **Heute / Today**, **Zuletzt verwendetes Datum / Last used date**, and **Letzte Seilschaft wiederholen / Repeat last rope team** reuse only successful saves during the current app session. Today uses the local calendar. The other helpers are initially disabled, shared across both entry points, and reset on reload. Repeat copies people, roles, styles, attempts, and order—not notes or manual grade overrides. Grades derive afresh for the target route. Failed/cancelled saves do not update helpers.
 
-Uncertain dates and TB5/source metadata stay read-only. If a historical ascent has a valid exact stored date, that date is locked while supported metadata remains editable. Without a valid exact date, Edit is disabled with an explanation; confirmed deletion remains available. No fuzzy-date conversion, multi-pitch editing, or ranked partner picker is provided.
+Uncertain dates and TB5/source metadata stay read-only. If a historical ascent has a valid exact stored date, that date is locked while supported metadata remains editable. Without a valid exact date, Edit is disabled with an explanation; confirmed deletion remains available. No fuzzy-date conversion, per-pitch ascent editor, or ranked partner picker is provided.
 
 ### Stored Ordering and Reorder API
 
@@ -213,7 +249,7 @@ New positioned records and parent/group/date moves append last among **all** des
 `POST /api/<resource>/reorder` accepts `id`, `anchor_id`, and `placement` (`before`/`after`), plus the following scope:
 
 | Resource | Scope |
-|---|---|
+| --- | --- |
 | `regionen` | `parent_id`: country ID, or `null` for countryless regions |
 | `gebiete` | `parent_id`: region ID |
 | `gipfel` | `parent_id`: area ID; `gruppe_id`: group ID or `null` for ungrouped summits |

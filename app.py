@@ -5,6 +5,7 @@ FastAPI + SQLite (read & write)
 
 import argparse
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import uuid
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from contextlib import asynccontextmanager, contextmanager
 from typing import Literal, Optional
@@ -19,7 +21,7 @@ from typing import Literal, Optional
 import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, StrictStr, field_validator, model_validator
 from starlette.background import BackgroundTask
 
 from api_models import (
@@ -47,6 +49,7 @@ from api_models import (
     GipfelListItem,
     GipfeltypLookup,
     Grade,
+    GradeUiaaLookup,
     GrdsprungLookup,
     GruppeDetail,
     GruppeLookup,
@@ -588,12 +591,16 @@ def _hierarchy_subtree(table: str, record_id: int) -> dict[str, tuple[str, list]
     return selections
 
 
-def _subtree_dependents(selections: dict[str, tuple[str, list]]) -> dict[str, tuple[str, list]]:
+def _subtree_dependents(
+    con: sqlite3.Connection, selections: dict[str, tuple[str, list]]
+) -> dict[str, tuple[str, list]]:
     result = dict(selections)
-    query, params = result["WEGE"]
-    result["BEGEHUNGEN"] = (f'SELECT ID FROM BEGEHUNGEN WHERE WEG_ID IN ({query})', params)
-    query, params = result["BEGEHUNGEN"]
-    result["SEILSCHAFT"] = (f'SELECT ID FROM SEILSCHAFT WHERE BEGEHUNG_ID IN ({query})', params)
+    weg_query, weg_params = result["WEGE"]
+    result["BEGEHUNGEN"] = (f'SELECT ID FROM BEGEHUNGEN WHERE WEG_ID IN ({weg_query})', weg_params)
+    beg_query, beg_params = result["BEGEHUNGEN"]
+    result["SEILSCHAFT"] = (f'SELECT ID FROM SEILSCHAFT WHERE BEGEHUNG_ID IN ({beg_query})', beg_params)
+    if {"ID", "WEG_ID"} <= _table_columns(con, "MSL"):
+        result["MSL"] = (f'SELECT ID FROM MSL WHERE WEG_ID IN ({weg_query})', weg_params)
     return result
 
 
@@ -671,7 +678,7 @@ def _delete_upper_hierarchy(table: str, record_id: int, force: bool):
                     _ensure_table_writable(con, child, ("WEG_ID", key), (("WEG_ID", "WEGE", "ID"), (key, lookup, "ID")))
             if counts.get("MSL"):
                 _ensure_table_writable(con, "MSL", ("WEG_ID",), (("WEG_ID", "WEGE", "ID"),))
-            dependent_selections = _subtree_dependents(selections)
+            dependent_selections = _subtree_dependents(con, selections)
             blocked = _unsupported_subtree_dependencies(con, dependent_selections)
             if blocked:
                 raise HTTPException(status_code=409, detail={
@@ -775,6 +782,22 @@ class GipfelPayload(BaseModel):
         return _validate_flag(v)
 
 
+class WegMslPayload(BaseModel):
+    NSL: Optional[StrictInt] = None
+    L: Optional[StrictInt] = None
+    TZ: Optional[StrictStr] = None
+    TK: Optional[StrictStr] = None
+    TA: Optional[StrictStr] = None
+    EINSTUFUNG: Optional[StrictStr] = None
+    GRDXUIAA: Optional[StrictInt] = None
+    GRDXAUIAA: Optional[StrictInt] = None
+    GRDAUIAA: Optional[StrictInt] = None
+    SICHERUNG: Optional[StrictStr] = None
+    ABSTIEG: Optional[StrictStr] = None
+    ZUSTIEG: Optional[StrictStr] = None
+    EINSTIEG: Optional[StrictStr] = None
+
+
 class WegPayload(BaseModel):
     WEG: str
     GIPFEL_ID: int
@@ -819,6 +842,7 @@ class WegPayload(BaseModel):
     lage: Optional[list[int]] = None
     neigung: Optional[list[int]] = None
     sicherung: Optional[list[int]] = None
+    msl: Optional[WegMslPayload] = None
 
     @field_validator("WEG")
     @classmethod
@@ -1616,6 +1640,15 @@ def get_grade_lookup():
         return rows(con, "SELECT GRDX, GRD, GRDR FROM GRADE ORDER BY GRDX")
 
 
+@app.get("/api/gradeuiaa", response_model=list[GradeUiaaLookup])
+def get_gradeuiaa():
+    with db() as con:
+        if not _has_column(con, "GRADEUIAA", "GRDXUIAA"):
+            return []
+        projection = _optional_columns_sql(con, "GRADEUIAA", "g", ("GRDUIAA",))
+        return rows(con, f'SELECT g.GRDXUIAA, {projection} FROM "GRADEUIAA" g ORDER BY g.GRDXUIAA')
+
+
 def _edit_lookup(table: str, columns: tuple[str, ...]):
     """Only called with static table/column names; never returns binary symbols."""
     with db() as con:
@@ -2149,7 +2182,46 @@ def _lookup_text(con, table: str, column: str, value: Optional[int]) -> Optional
     return row[0] if row else None
 
 
-def _weg_inline_metadata_sql(existing: set[str], weg_cols: set[str]) -> tuple[str, str]:
+def _weg_msl_summary_sql(
+    con: sqlite3.Connection, existing: set[str], weg_cols: set[str]
+) -> tuple[str, str]:
+    """Build schema-aware grouped MSL summary and route-type SQL fragments (1:1 per route)."""
+    selects: list[str] = []
+    joins: list[str] = []
+
+    if "TYP" in weg_cols:
+        selects.append("w.TYP")
+        if "WEGETYPEN" in existing and {"ID", "WEGTYP"} <= _table_columns(con, "WEGETYPEN"):
+            selects.append("wt.WEGTYP as TYP_TEXT")
+            joins.append("LEFT JOIN WEGETYPEN wt ON wt.ID = w.TYP")
+        else:
+            selects.append("NULL as TYP_TEXT")
+    else:
+        selects.append("NULL as TYP, NULL as TYP_TEXT")
+
+    msl_cols = _table_columns(con, "MSL") if "MSL" in existing else set()
+    if "WEG_ID" in msl_cols:
+        nsl_expr = "CASE WHEN COUNT(*) = 1 THEN MAX(NSL) ELSE NULL END" if "NSL" in msl_cols else "NULL"
+        l_expr = "CASE WHEN COUNT(*) = 1 THEN MAX(L) ELSE NULL END" if "L" in msl_cols else "NULL"
+        selects.append(
+            "COALESCE(msl_sum.MSL_COUNT, 0) as MSL_COUNT, "
+            "msl_sum.MSL_NSL as MSL_NSL, msl_sum.MSL_L as MSL_L"
+        )
+        joins.append(
+            "LEFT JOIN ("
+            f"SELECT WEG_ID, COUNT(*) as MSL_COUNT, {nsl_expr} as MSL_NSL, {l_expr} as MSL_L "
+            "FROM MSL GROUP BY WEG_ID"
+            ") msl_sum ON msl_sum.WEG_ID = w.ID"
+        )
+    else:
+        selects.append("NULL as MSL_COUNT, NULL as MSL_NSL, NULL as MSL_L")
+
+    return ", ".join(selects), "\n".join(joins)
+
+
+def _weg_inline_metadata_sql(
+    con: sqlite3.Connection, existing: set[str], weg_cols: set[str]
+) -> tuple[str, str]:
     """Build defensive SELECT and JOIN fragments for inline route row metadata."""
     selects: list[str] = []
     joins: list[str] = []
@@ -2175,6 +2247,11 @@ def _weg_inline_metadata_sql(existing: set[str], weg_cols: set[str]) -> tuple[st
             selects.append("NULL as STATUS_TEXT")
     else:
         selects.append("NULL as STATUS, NULL as STATUS_TEXT")
+
+    msl_select, msl_joins = _weg_msl_summary_sql(con, existing, weg_cols)
+    selects.append(msl_select)
+    if msl_joins:
+        joins.append(msl_joins)
 
     return ", ".join(selects), "\n".join(joins)
 
@@ -2205,7 +2282,7 @@ def _fetch_gipfel_detail(con, gipfel_id: int):
     if not {"ID", "STATUS"} <= _table_columns(con, "STATUS"):
         existing.discard("STATUS")
     weg_cols = _table_columns(con, "WEGE")
-    inline_select, inline_joins = _weg_inline_metadata_sql(existing, weg_cols)
+    inline_select, inline_joins = _weg_inline_metadata_sql(con, existing, weg_cols)
     wege = rows(con, f"""
         SELECT w.ID, w.WEG, w.NAME2, w.GRDX, g.GRDR as GRAD_TEXT, w.GRDXOU, w.GRDXRP,
                {inline_select},
@@ -2430,7 +2507,7 @@ def get_wege(
 
         existing = _existing_tables(con)
         weg_cols = _table_columns(con, "WEGE")
-        inline_select, inline_joins = _weg_inline_metadata_sql(existing, weg_cols)
+        inline_select, inline_joins = _weg_inline_metadata_sql(con, existing, weg_cols)
         sql = f"""
             SELECT w.ID, w.WEG, w.NAME2, w.GRDX, g.GRDR as GRAD_TEXT,
                    w.GRDXOU, gou.GRDR as GRAD_OU_TEXT,
@@ -2638,7 +2715,7 @@ def get_wege_tree(
         own, own_params = owner_ascent_filter(owner_id, successful_only=True)
         existing = _existing_tables(con)
         weg_cols = _table_columns(con, "WEGE")
-        inline_select, inline_joins = _weg_inline_metadata_sql(existing, weg_cols)
+        inline_select, inline_joins = _weg_inline_metadata_sql(con, existing, weg_cols)
         items = rows(con, f"""
             SELECT w.ID, w.WEG, w.NAME2, w.GRDX, g.GRDR as GRAD_TEXT,
                    w.GRDXOU, gou.GRDR as GRAD_OU_TEXT,
@@ -2716,6 +2793,67 @@ def _replace_route_attributes(con, weg_id: int, collections: dict[str, list[int]
                         [(weg_id, lookup_id, pos) for pos, lookup_id in enumerate(ids, 1)])
 
 
+MSL_OPTIONAL_COLUMNS = (
+    "ID",
+    "NSL",
+    "L",
+    "TZ",
+    "TK",
+    "TA",
+    "EINSTUFUNG",
+    "GRDXUIAA",
+    "GRDXAUIAA",
+    "GRDAUIAA",
+    "SICHERUNG",
+    "ABSTIEG",
+    "ZUSTIEG",
+    "EINSTIEG",
+    "APUNKT",
+)
+
+
+def _fetch_weg_msl(con: sqlite3.Connection, weg_id: int, existing: set[str]) -> dict:
+    if "MSL" not in existing:
+        return {"status": "unavailable", "records": []}
+    msl_cols = _table_columns(con, "MSL")
+    if "WEG_ID" not in msl_cols:
+        return {"status": "unavailable", "records": []}
+    has_uiaa = "GRADEUIAA" in existing and {"GRDXUIAA", "GRDUIAA"} <= _table_columns(con, "GRADEUIAA")
+    projection = _optional_columns_sql(con, "MSL", "m", MSL_OPTIONAL_COLUMNS)
+    selects = [projection, "m.WEG_ID AS WEG_ID"]
+    joins: list[str] = []
+    if "GRDXUIAA" in msl_cols and has_uiaa:
+        selects.append("gu.GRDUIAA AS GRAD_UIAA_TEXT")
+        joins.append("LEFT JOIN GRADEUIAA gu ON gu.GRDXUIAA = m.GRDXUIAA")
+    else:
+        selects.append("NULL AS GRAD_UIAA_TEXT")
+    if "GRDXAUIAA" in msl_cols and has_uiaa:
+        selects.append("gua.GRDUIAA AS GRAD_OBL_UIAA_TEXT")
+        joins.append("LEFT JOIN GRADEUIAA gua ON gua.GRDXUIAA = m.GRDXAUIAA")
+    else:
+        selects.append("NULL AS GRAD_OBL_UIAA_TEXT")
+    order_sql = "ORDER BY m.ID ASC" if "ID" in msl_cols else ""
+    join_sql = "\n        ".join(joins)
+    records = rows(
+        con,
+        f"""
+        SELECT {", ".join(selects)}
+        FROM MSL m
+        {join_sql}
+        WHERE m.WEG_ID = ?
+        {order_sql}
+        """,
+        (weg_id,),
+    )
+    if not records:
+        status = "absent"
+    elif len(records) == 1:
+        status = "single"
+    else:
+        status = "conflict"
+    return {"status": status, "records": records}
+
+
 def _fetch_weg_detail(con, weg_id: int):
     existing = _existing_tables(con)
     weg_cols = _table_columns(con, "WEGE")
@@ -2746,6 +2884,12 @@ def _fetch_weg_detail(con, weg_id: int):
         extra_joins.append("LEFT JOIN STATUS st ON st.ID = w.STATUS AND w.STATUS > 0")
     else:
         extra_selects.append("NULL as STATUS_TEXT")
+
+    if "TYP" in weg_cols and "WEGETYPEN" in existing and {"ID", "WEGTYP"} <= _table_columns(con, "WEGETYPEN"):
+        extra_selects.append("wt.WEGTYP as TYP_TEXT")
+        extra_joins.append("LEFT JOIN WEGETYPEN wt ON wt.ID = w.TYP")
+    else:
+        extra_selects.append("NULL as TYP_TEXT")
 
     if "W_HEINI" in weg_cols and "WERTUNGHEINI" in existing:
         extra_selects.append("CASE WHEN w.W_HEINI > 0 THEN wh.WHEINI ELSE NULL END as W_HEINI_TEXT")
@@ -2868,6 +3012,7 @@ def _fetch_weg_detail(con, weg_id: int):
     else:
         weg["parent_weg"] = None
         weg["varianten"] = []
+    weg["msl"] = _fetch_weg_msl(con, weg_id, existing)
     own, own_params = owner_ascent_filter(_owner_id(con))
     weg["begehungen"] = rows(con, f"""
         SELECT b.ID, b.DATUM, b.NOTIZ,
@@ -2899,7 +3044,7 @@ def get_weg_detail(weg_id: int):
 def create_weg(payload: WegPayload):
     try:
         with write_db() as con:
-            data = payload.model_dump(exclude_unset=True)
+            data = payload.model_dump(exclude_unset=True, exclude={"msl"})
             collections = _extract_route_attributes(con, data)
             for field in ("B", "X", "A_HEINI", "A_KKF"):
                 data.setdefault(field, "F")
@@ -2908,6 +3053,7 @@ def create_weg(payload: WegPayload):
             _place_record(con, "WEGE", data)
             new_id = _persist_record(con, "WEGE", data)
             _replace_route_attributes(con, new_id, collections)
+            _apply_weg_msl(con, new_id, payload)
             return _fetch_weg_detail(con, new_id)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
@@ -2922,7 +3068,7 @@ def update_weg(weg_id: int, payload: WegPayload):
             existing = one(con, "SELECT * FROM WEGE WHERE ID = ?", (weg_id,))
             if not existing:
                 raise HTTPException(status_code=404, detail=f"Weg {weg_id} not found")
-            data = payload.model_dump(exclude_unset=True)
+            data = payload.model_dump(exclude_unset=True, exclude={"msl"})
             collections = _extract_route_attributes(con, data)
             if data.get("PRIVAT", "F") is None:
                 data.pop("PRIVAT")
@@ -2931,9 +3077,104 @@ def update_weg(weg_id: int, payload: WegPayload):
             _place_record(con, "WEGE", data, existing)
             _persist_record(con, "WEGE", data, weg_id)
             _replace_route_attributes(con, weg_id, collections)
+            _apply_weg_msl(con, weg_id, payload)
             return _fetch_weg_detail(con, weg_id)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=422, detail=f"Database integrity error: {exc}") from exc
+
+
+SQLITE_MIN_INT = -(2**63)
+SQLITE_MAX_INT = 2**63 - 1
+MSL_TIME_FIELDS = frozenset({"TZ", "TK", "TA"})
+MSL_TEXT_FIELDS = frozenset({"EINSTUFUNG", "SICHERUNG", "ABSTIEG", "ZUSTIEG", "EINSTIEG"})
+MSL_UIAA_FIELDS = frozenset({"GRDXUIAA", "GRDXAUIAA"})
+MSL_POSITIVE_INT_FIELDS = frozenset({"NSL", "L"})
+_MSL_TIME_RE = re.compile(r"^(?:\d+(?:[.,]\d+)?|[.,]\d+)$")
+
+
+def _parse_msl_time(field: str, raw: str) -> Optional[str]:
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    if not _MSL_TIME_RE.match(trimmed):
+        raise HTTPException(status_code=422, detail=f"Invalid {field}: must be nonnegative decimal hours")
+    try:
+        value = Decimal(trimmed.replace(",", "."))
+    except InvalidOperation as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid {field}: must be nonnegative decimal hours") from exc
+    if not value.is_finite() or value < 0:
+        raise HTTPException(status_code=422, detail=f"Invalid {field}: must be nonnegative decimal hours")
+    if value == 0:
+        return "0"
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _check_uiaa_reference(con: sqlite3.Connection, value: int, field: str) -> None:
+    if value < SQLITE_MIN_INT or value > SQLITE_MAX_INT:
+        raise HTTPException(status_code=422, detail=f"Invalid {field}: integer out of supported storage range")
+    if not _has_column(con, "GRADEUIAA", "GRDXUIAA"):
+        raise HTTPException(status_code=503, detail="Required lookup table GRADEUIAA is unavailable")
+    if not con.execute("SELECT 1 FROM GRADEUIAA WHERE GRDXUIAA = ?", (value,)).fetchone():
+        raise HTTPException(status_code=422, detail=f"Invalid {field}: {value} does not exist in GRADEUIAA")
+
+
+def _prepare_msl_write(con: sqlite3.Connection, msl_fields: dict, existing_msl: Optional[dict]) -> dict:
+    prepared: dict = {}
+    for field, value in msl_fields.items():
+        if existing_msl is not None and field in existing_msl and value == existing_msl[field]:
+            continue
+        if value is None:
+            prepared[field] = None
+            continue
+        if field in MSL_POSITIVE_INT_FIELDS:
+            if value <= 0 or value > SQLITE_MAX_INT:
+                raise HTTPException(status_code=422, detail=f"Invalid {field}: must be a positive integer")
+            prepared[field] = value
+        elif field == "GRDAUIAA":
+            if value < 0 or value > 5:
+                raise HTTPException(status_code=422, detail="Invalid GRDAUIAA: must be an integer between 0 and 5")
+            prepared[field] = value
+        elif field in MSL_UIAA_FIELDS:
+            _check_uiaa_reference(con, value, field)
+            prepared[field] = value
+        elif field in MSL_TIME_FIELDS:
+            prepared[field] = _parse_msl_time(field, value)
+        elif field in MSL_TEXT_FIELDS:
+            prepared[field] = value if value.strip() else None
+    return prepared
+
+
+def _apply_weg_msl(con: sqlite3.Connection, weg_id: int, payload: WegPayload) -> None:
+    if "msl" not in payload.model_fields_set:
+        return
+    if payload.msl is None:
+        _ensure_table_writable(con, "MSL", ("WEG_ID",), (("WEG_ID", "WEGE", "ID"),))
+        existing_rows = rows(con, "SELECT * FROM MSL WHERE WEG_ID = ? ORDER BY ID ASC", (weg_id,))
+        if len(existing_rows) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Route has multiple MSL records; resolve duplicates before removing MSL.",
+            )
+        if len(existing_rows) == 1:
+            con.execute("DELETE FROM MSL WHERE ID = ?", (existing_rows[0]["ID"],))
+        return
+    msl_fields = payload.msl.model_dump(exclude_unset=True)
+    _ensure_table_writable(con, "MSL", ("WEG_ID", *msl_fields), (("WEG_ID", "WEGE", "ID"),))
+    existing_rows = rows(con, "SELECT * FROM MSL WHERE WEG_ID = ? ORDER BY ID ASC", (weg_id,))
+    if len(existing_rows) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Route has multiple MSL records; resolve duplicates before editing MSL.",
+        )
+    existing_msl = existing_rows[0] if existing_rows else None
+    prepared = _prepare_msl_write(con, msl_fields, existing_msl)
+    if existing_msl is None:
+        _persist_record(con, "MSL", {"WEG_ID": weg_id, **prepared})
+    else:
+        _persist_record(con, "MSL", prepared, existing_msl["ID"])
 
 
 def _validate_weg_data(con, data: dict):
@@ -2951,6 +3192,31 @@ def _validate_weg_data(con, data: dict):
             _check_reference(con, lookup, data[field], field)
     if "QW" in data:
         _check_quality(con, data["QW"], "QW")
+
+
+@app.delete("/api/wege/{weg_id}/msl/{msl_id}", response_model=DeleteResult)
+def delete_weg_msl_duplicate(weg_id: int, msl_id: int):
+    try:
+        with write_db() as con:
+            _ensure_table_writable(con, "MSL", ("WEG_ID",), (("WEG_ID", "WEGE", "ID"),))
+            if not one(con, "SELECT ID FROM WEGE WHERE ID = ?", (weg_id,)):
+                raise HTTPException(status_code=404, detail=f"Weg {weg_id} not found")
+            selected = one(con, "SELECT ID, WEG_ID FROM MSL WHERE ID = ?", (msl_id,))
+            if not selected or selected["WEG_ID"] != weg_id:
+                raise HTTPException(status_code=404, detail=f"MSL record {msl_id} not found for Weg {weg_id}")
+            count = con.execute("SELECT COUNT(*) FROM MSL WHERE WEG_ID = ?", (weg_id,)).fetchone()[0]
+            if count <= 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Weg {weg_id} has no duplicate MSL conflict to resolve.",
+                )
+            con.execute("DELETE FROM MSL WHERE ID = ? AND WEG_ID = ?", (msl_id, weg_id))
+            return {"deleted": {"MSL": 1}}
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete MSL record {msl_id} due to unsupported dependent records: {exc}",
+        ) from exc
 
 
 @app.delete("/api/wege/{weg_id}", response_model=DeleteResult)
@@ -3095,12 +3361,16 @@ def get_begehungen(
         ).fetchone()[0]
 
         unscoped_flag = 1 if owner_id is None else 0
+        existing = _existing_tables(con)
+        weg_cols = _table_columns(con, "WEGE")
         grdo_select = _optional_columns_sql(con, "WEGE", "w", ("GRDO",))
+        msl_select, msl_joins = _weg_msl_summary_sql(con, existing, weg_cols)
         sql = f"""
             WITH {role_cte}
             SELECT b.ID, b.DATUM, b.NOTIZ,
                     w.WEG, w.ID as WEG_ID,
                     w.GRDX, g.GRDR as GRAD_TEXT, {grdo_select},
+                    {msl_select},
                    gp.GIPFEL, gp.ID as GIPFEL_ID,
                    ge.GEBIET, ge.ID as GEBIET_ID,
                    GROUP_CONCAT(DISTINCT p.VORNAME || ' ' || p.NAME) as PARTNER,
@@ -3114,6 +3384,7 @@ def get_begehungen(
             JOIN GIPFEL gp ON gp.ID = w.GIPFEL_ID
             LEFT JOIN GEBIETE ge ON ge.ID = gp.GEBIET_ID
             LEFT JOIN GRADE g ON g.GRDX = w.GRDX
+            {msl_joins}
             LEFT JOIN SEILSCHAFT s ON s.BEGEHUNG_ID = b.ID
             LEFT JOIN PERSONEN p ON p.ID = s.PERSON_ID
             LEFT JOIN BEGSTIL bs ON bs.ID = s.STIL
@@ -3506,7 +3777,10 @@ def get_begehungen_day(
             summary["N_NOTIZEN"] = len(tagesnotizen)
 
         has_posnr = _has_column(con, "BEGEHUNGEN", "POSNR")
+        existing = _existing_tables(con)
+        weg_cols = _table_columns(con, "WEGE")
         grdo_select = _optional_columns_sql(con, "WEGE", "w", ("GRDO",))
+        msl_select, msl_joins = _weg_msl_summary_sql(con, existing, weg_cols)
         posnr_select = "b.POSNR" if has_posnr else "NULL AS POSNR"
         posnr_order = (
             "CASE WHEN b.POSNR IS NULL THEN 1 ELSE 0 END, b.POSNR, b.ID"
@@ -3521,6 +3795,7 @@ def get_begehungen_day(
             SELECT b.ID, b.DATUM, {posnr_select}, b.NOTIZ,
                     w.WEG, w.ID as WEG_ID,
                     w.GRDX, g.GRDR as GRAD_TEXT, {grdo_select},
+                    {msl_select},
                    gp.GIPFEL, gp.ID as GIPFEL_ID,
                    ge.GEBIET, ge.ID as GEBIET_ID,
                    GROUP_CONCAT(DISTINCT p.VORNAME || ' ' || p.NAME) as PARTNER,
@@ -3535,6 +3810,7 @@ def get_begehungen_day(
             JOIN GIPFEL gp ON gp.ID = w.GIPFEL_ID
             LEFT JOIN GEBIETE ge ON ge.ID = gp.GEBIET_ID
             LEFT JOIN GRADE g ON g.GRDX = w.GRDX
+            {msl_joins}
             LEFT JOIN SEILSCHAFT s ON s.BEGEHUNG_ID = b.ID
             LEFT JOIN PERSONEN p ON p.ID = s.PERSON_ID
             LEFT JOIN BEGSTIL bs ON bs.ID = s.STIL
@@ -3561,8 +3837,12 @@ def get_begehungen_day(
 
 
 def _fetch_begehung_detail(con, beg_id: int):
-    beg = one(con, """
+    existing = _existing_tables(con)
+    weg_cols = _table_columns(con, "WEGE")
+    msl_select, msl_joins = _weg_msl_summary_sql(con, existing, weg_cols)
+    beg = one(con, f"""
         SELECT b.*, w.WEG, w.GRDX, g.GRDR as GRAD_TEXT,
+               {msl_select},
                gp.GIPFEL, ge.GEBIET, r.REGION
         FROM BEGEHUNGEN b
         JOIN WEGE w ON w.ID = b.WEG_ID
@@ -3570,6 +3850,7 @@ def _fetch_begehung_detail(con, beg_id: int):
         LEFT JOIN GEBIETE ge ON ge.ID = gp.GEBIET_ID
         LEFT JOIN REGIONEN r ON r.ID = ge.REGION_ID
         LEFT JOIN GRADE g ON g.GRDX = w.GRDX
+        {msl_joins}
         WHERE b.ID = ?
     """, (beg_id,))
     if not beg:
